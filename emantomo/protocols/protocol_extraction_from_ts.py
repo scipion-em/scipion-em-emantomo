@@ -39,7 +39,8 @@ from pwem.convert.headers import fixVolume
 from pwem.objects import Transform
 from pyworkflow.protocol import PointerParam, FloatParam, LEVEL_ADVANCED, GE, LE, GT, IntParam, BooleanParam, \
     STEPS_PARALLEL
-from pyworkflow.utils import Message, replaceExt, removeExt, createLink
+from pyworkflow.object import Set
+from pyworkflow.utils import Message, replaceExt, removeExt, createLink, cleanPath, cleanPattern
 from emantomo.convert import coords2Json, ts2Json, ctfTomo2Json
 from tomo.constants import TR_EMAN, SCIPION
 from tomo.objects import SetOfLandmarkModels, LandmarkModel, Coordinate3D, SetOfSubTomograms, SetOfCoordinates3D, \
@@ -150,14 +151,15 @@ class EmanProtTSExtraction(ProtEmantomoBase):
     # --------------------------- INSERT steps functions ----------------------
     def _insertAllSteps(self):
         pIds = []
-        mdObjDict = self._initialize()
-        for mdObj in mdObjDict.values():
-            createPrjId = self._insertFunctionStep(self.createExtractionEmanPrjStep, mdObj)
-            convertInId = self._insertFunctionStep(self.convertTsStep, mdObj, prerequisites=createPrjId)
-            writeJsonId = self._insertFunctionStep(self.writeData2JsonFileStep, mdObj, prerequisites=convertInId)
-            extractId = self._insertFunctionStep(self.extractParticlesStep, mdObj, prerequisites=writeJsonId)
-            convertOutId = self._insertFunctionStep(self.convertOutputStep, mdObj, prerequisites=extractId)
-            createOutputId = self._insertFunctionStep(self.createOutputStep, mdObj, prerequisites=convertOutId)
+        self.mdDict = self._initialize()
+        # Only persistable arguments: Continue rebuilds the steps from them
+        for tsId in self.mdDict:
+            createPrjId = self._insertFunctionStep(self.createExtractionEmanPrjStep, tsId)
+            convertInId = self._insertFunctionStep(self.convertTsStep, tsId, prerequisites=createPrjId)
+            writeJsonId = self._insertFunctionStep(self.writeData2JsonFileStep, tsId, prerequisites=convertInId)
+            extractId = self._insertFunctionStep(self.extractParticlesStep, tsId, prerequisites=writeJsonId)
+            convertOutId = self._insertFunctionStep(self.convertOutputStep, tsId, prerequisites=extractId)
+            createOutputId = self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=convertOutId)
             pIds.extend([createPrjId, convertInId, writeJsonId, extractId, convertOutId, createOutputId])
         self._insertFunctionStep(self._closeOutputSet, prerequisites=pIds)
 
@@ -191,7 +193,11 @@ class EmanProtTSExtraction(ProtEmantomoBase):
         # Generate the md object data units as a dict
         return self.genMdObjDict(inTsSet, inCtfSet, coords)
 
-    def createExtractionEmanPrjStep(self, mdObj):
+    def createExtractionEmanPrjStep(self, tsId: str):
+        self._runTsStep(tsId, 'creating the project', self._createExtractionEmanPrjStep)
+
+    def _createExtractionEmanPrjStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         logger.info(f'Creating the project for tsIf = {mdObj.tsId}...')
         # Create project dir structure
         tomogramsDir = self.getTomogramsDir()
@@ -200,7 +206,11 @@ class EmanProtTSExtraction(ProtEmantomoBase):
         tomoFName = mdObj.inTomo.getFileName()
         createLink(tomoFName, join(tomogramsDir, basename(tomoFName)))
 
-    def writeData2JsonFileStep(self, mdObj):
+    def writeData2JsonFileStep(self, tsId: str):
+        self._runTsStep(tsId, 'writing the json files', self._writeData2JsonFileStep)
+
+    def _writeData2JsonFileStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         logger.info(f'Writing the json files for TS {mdObj.tsId}...')
         mode = 'a' if exists(mdObj.jsonFile) else 'w'
         coords2Json(mdObj, self.emanDict, self.groupIds, self.getBoxSize(), doFlipZ=self.doFlipZInTomo.get(),
@@ -208,12 +218,24 @@ class EmanProtTSExtraction(ProtEmantomoBase):
         ts2Json(mdObj, mode='a')
         ctfTomo2Json(mdObj, self.sphAb, self.voltage, mode='a')
 
-    def extractParticlesStep(self, mdObj):
+    def extractParticlesStep(self, tsId: str):
+        self._runTsStep(tsId, 'extracting the particles', self._extractParticlesStep)
+
+    def _extractParticlesStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         logger.info(f'Extracting the particles from TS {mdObj.tsId}...')
+        # EMAN appends the particles to the stacks: what a previous execution of this step left would be duplicated
+        fName = self._getEmanFName(tsId)
+        cleanPath(self._getExtraPath(PARTICLES_DIR, fName), self._getExtraPath(PARTICLES_3D_DIR, fName))
+        cleanPattern(join(self.getStack3dDir(), f'{removeExt(fName)}-*.mrc'))
         program = Plugin.getProgram('e2spt_extract.py')
         self.runJob(program, self._genExtractArgs(mdObj), cwd=self._getExtraPath())
 
-    def convertOutputStep(self, mdObj):
+    def convertOutputStep(self, tsId: str):
+        self._runTsStep(tsId, 'unstacking the particles', self._convertOutputStep)
+
+    def _convertOutputStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         logger.info(f'Converting and unstacking the 3D particles from TS {mdObj.tsId} into MRC...')
         fName = self._getEmanFName(mdObj.tsId)
         # Unstack the 3d particles HDF stack into individual MRC files
@@ -226,9 +248,22 @@ class EmanProtTSExtraction(ProtEmantomoBase):
         # outFile = replaceExt(inFile, 'mrc')
         # self.convertBetweenHdfAndMrc(inFile, outFile)
 
-    def createOutputStep(self, mdObj):
-        tsId = mdObj.tsId
+    def createOutputStep(self, tsId: str):
+        self._runTsStep(tsId, 'registering the particles', self._createOutputStep)
+
+    def _createOutputStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         logger.info(f'Creating the outputs corresponding to TS {tsId}...')
+        with self._lock:  # Steps run in parallel
+            self._registerOutputs(mdObj)
+
+    def _registerOutputs(self, mdObj):
+        tsId = mdObj.tsId
+        subtomoSet = getattr(self, self._possibleOutputs.subtomograms.name, None)
+        if subtomoSet and tsId in subtomoSet.getUniqueValues('_tsId'):
+            # Registered by a previous execution of this step, e.g. before a Continue
+            logger.info(f'TS {tsId} is already in the outputs, skipping.')
+            return
         subtomoSet = self.getOutSetOfParticles()
         # Generate the fiducial model (for data visualization purpose)
         fiducialModelGaps = self.getOutSetIfFiducials()
@@ -245,9 +280,11 @@ class EmanProtTSExtraction(ProtEmantomoBase):
 
         _, _, nImgs = mdObj.ts.getDimensions()
         inCoords = mdObj.particles if self.inParticles else mdObj.coords
-        subtomoFiles = sorted(glob.glob(self._getExtraPath(PARTICLES_3D_DIR, '%s*.mrc' % tsId)))
-        stack2d = glob.glob(self._getExtraPath(PARTICLES_DIR, '%s*.hdf' % tsId))[0]
-        stack3d = glob.glob(self._getExtraPath(PARTICLES_3D_DIR, '%s*.hdf' % tsId))[0]
+        # The files of this tsId only, never those of another one that starts the same (TS_1 and TS_10)
+        fName = self._getEmanFName(tsId)
+        subtomoFiles = sorted(glob.glob(self._getExtraPath(PARTICLES_3D_DIR, f'{removeExt(fName)}-*.mrc')))
+        stack2d = self._getExtraPath(PARTICLES_DIR, fName)
+        stack3d = self._getExtraPath(PARTICLES_3D_DIR, fName)
 
         nTotalParticles = mdObj.processingInd
         particleCounter = 0
@@ -408,6 +445,8 @@ class EmanProtTSExtraction(ProtEmantomoBase):
     def createLandmarkModelGaps(self, ts):
         tsId = ts.getTsId()
         landmarkModelGapsFilePath = self._getExtraPath(str(tsId) + "_gaps.sfid")
+        # addLandmark appends: a file left by an earlier attempt would get its landmarks twice
+        cleanPath(landmarkModelGapsFilePath)
         landmarkModelGaps = LandmarkModel(tsId=tsId,
                                           tiltSeriesPointer=ts,
                                           fileName=landmarkModelGapsFilePath,
@@ -449,6 +488,8 @@ class EmanProtTSExtraction(ProtEmantomoBase):
                 # The input are coordinates
                 outParticles.setCoordinates3D(inParticlesPointer)
             outParticles.setSamplingRate(self.currentSRate)
+            # Open until every tilt series is done: consumers must not take what is there as all there is
+            outParticles.setStreamState(Set.STREAM_OPEN)
             # Define outputs and relations
             self._defineOutputs(**{self._possibleOutputs.subtomograms.name: outParticles})
             self._defineSourceRelation(getattr(self, IN_SUBTOMOS), outParticles)
@@ -467,6 +508,7 @@ class EmanProtTSExtraction(ProtEmantomoBase):
             outFiducials = SetOfLandmarkModels.create(self._getPath(), suffix='Gaps')
             outFiducials.copyInfo(inTs)
             outFiducials.setSetOfTiltSeries(inTsPointer)
+            outFiducials.setStreamState(Set.STREAM_OPEN)
             # Define outputs and relations
             self._defineOutputs(**{self._possibleOutputs.projected2DCoordinates.name: outFiducials})
             self._defineSourceRelation(inTsPointer, outFiducials)

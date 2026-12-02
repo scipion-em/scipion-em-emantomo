@@ -313,8 +313,19 @@ class EmanProtTomoRefinementNew(EmanProtRefineNewBase):
             if len(i) == 1:
                 unrolledList.append(i)
             else:
-                unrolledList += [i[0]] * int(i[1])
+                unrolledList += [i[0]] * int(i[1:])
         return len(unrolledList) - unrolledList[::-1].index('p')
 
     # --------------------------- INFO functions --------------------------------
+    def _validate(self):
+        errorMsg = super()._validate()
+        if not any(i.strip().startswith('p') for i in self.iters.get().split(',')):
+            errorMsg.append("At least one 'p' iteration is required: EMAN only writes the particle alignments in them.")
+        inParticles = self.getAttrib(IN_SUBTOMOS)
+        ref = self.getRefVol()
+        if inParticles and self._getGoldModeCmd(inParticles) == '--goldcontinue' and not (ref and ref.hasHalfMaps()):
+            errorMsg.append('The particles come from a previous refinement, which is continued (EMAN --goldcontinue). '
+                            'It requires a reference with its even/odd halves.')
+        return errorMsg
+
 

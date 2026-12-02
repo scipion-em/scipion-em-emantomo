@@ -23,7 +23,9 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
-from os.path import exists, basename
+import json
+import os
+from os.path import exists, basename, join
 from emantomo.constants import TOMOBOX
 from emantomo.protocols import EmanProtTsAlignTomoRec, EmanProtEstimateCTF, EmanProtTSExtraction, \
     EmanProtTomoInitialModelNew, EmanProtTomoRefinementNew, EmanProtMultiRefinementNew
@@ -42,6 +44,32 @@ from tomo.protocols.protocol_import_ctf import ImportChoice
 from tomo.protocols.protocol_import_tomograms import OUTPUT_NAME
 from tomo.tests import RE4_STA_TUTO, DataSetRe4STATuto
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
+from emantomo.constants import MATRIX, ROT_TR_MATRIX, SCORE, PARTICLES_3D_DIR
+from emantomo.convert.lstConvert import EmanLstReader
+from emantomo.objects import EmanParticle, EmanSetOfParticles
+from emantomo.protocols.protocol_base import IN_SUBTOMOS
+from emantomo.protocols.protocol_refine_multi_new import EmanMultiRefineNewOutputs
+from emantomo.protocols import protocol_ts_align_and_tomo_rec as tsAlignModule
+from emantomo.protocols.protocol_ts_align_and_tomo_rec import outputObjects as tsAlignOutputs
+from emantomo.constants import ALI_LOSS, TLT_PARAMS, TOMOGRAMS_DIR
+from unittest import mock
+import json as jsonModule
+import mrcfile
+import numpy as np
+from pyworkflow.protocol.protocol import FunctionStep
+from emantomo.protocols import protocol_extraction_from_ts as tsExtractionModule
+from emantomo.protocols.protocol_extraction_from_ts import outputObjects as tsExtractionOutputs
+from emantomo.objects import EmanMetaData
+from emantomo.constants import PARTICLES_3D_DIR as P3D_DIR, PARTICLES_DIR as P2D_DIR
+from tomo.objects import SetOfTomograms, Tomogram, SetOfCTFTomoSeries
+from tomo.constants import SCIPION
+from emantomo.protocols import protocol_estimate_ctf as estimateCtfModule
+from emantomo.protocols.protocol_base import REF_VOL
+from pwem.objects import Volume, Transform
+from tomo.objects import AverageSubTomogram
+
+TS_ALIGN_FAILED = getattr(tsAlignModule, 'OUTPUT_TS_FAILED_NAME', 'FailedTiltSeries')
 
 TS_54 = 'TS_54'
 TS_03 = 'TS_03'
@@ -109,8 +137,8 @@ class TestEmanTsAlignAndTomoRec(TestEmanBasePPPT):
 
         # CHECK THE OUTPUTS
         self.expectedTomoDimsDict[TS_03] = [1024, 1000, self.expectedTomoThk]
-        tsAligned = getattr(protTsAlignTomoRec, protTsAlignTomoRec._possibleOutputs.tiltSeries.name, None)
-        tomosRec = getattr(protTsAlignTomoRec, protTsAlignTomoRec._possibleOutputs.tomograms.name, None)
+        tsAligned = getattr(protTsAlignTomoRec, tsAlignOutputs.tiltSeries.name, None)
+        tomosRec = getattr(protTsAlignTomoRec, tsAlignOutputs.tomograms.name, None)
         self.assertIsNotNone(tsAligned, msg="There was a problem aligning the tilt-series")
         self.assertIsNotNone(tomosRec, msg="There was a problem reconstructing the tomograms")
         # Check the tilt series
@@ -151,8 +179,8 @@ class TestEmanTsAlignAndTomoRec(TestEmanBasePPPT):
 
         # Check the results
         self.expectedTomoDimsDict[TS_03] = [1050, 1000, self.expectedTomoThk]
-        tomosRec = getattr(protTsAlignTomoRec, protTsAlignTomoRec._possibleOutputs.tomograms.name, None)
-        tsAligned = getattr(protTsAlignTomoRec, protTsAlignTomoRec._possibleOutputs.tiltSeries.name, None)
+        tomosRec = getattr(protTsAlignTomoRec, tsAlignOutputs.tomograms.name, None)
+        tsAligned = getattr(protTsAlignTomoRec, tsAlignOutputs.tiltSeries.name, None)
         self.assertIsNone(tsAligned, msg="There was a problem aligning the tilt-series")
         self.assertIsNotNone(tomosRec, msg="There was a problem reconstructing the tomograms")
         # Check the tomograms
@@ -498,3 +526,499 @@ class TestEmanRefinementAndClassif(TestBaseRefineCyclePPPT):
         self.checkAliEmanParticles(refinedParticles, outParticles)
         # Check the classes
         self.checkClasses(outClasses, expectedSetSize=nClasses, expectedSRate=expectedSRate)
+
+
+class TestEmanResultsArePairedByParticle(SyntheticInputsTest):
+    """EMAN lists its results by stack and index within the stack: each result must go to that particle, whatever
+    the order of the input set (e.g. ts_54 extracted before ts_03 when the extraction runs in parallel)."""
+    INPUT = [('ts_54', 0), ('ts_54', 1), ('ts_03', 0)]  # Input order, by objId
+
+    def _particles(self, name='particles'):
+        particles = EmanSetOfParticles(filename=self._newSetFile(name))
+        particles.setSamplingRate(1.0)
+        for tsId, index in self.INPUT:
+            stack = join(self.dataDir, '%s__tomobox.hdf' % tsId)
+            particle = EmanParticle(stack3dHdf=stack)
+            particle.setLocation(index, stack)
+            particle.setTsId(tsId)
+            particle.setSamplingRate(1.0)
+            particles.append(particle)
+        particles.write()
+        return particles
+
+    @staticmethod
+    def _writeLst(fileName, rows):
+        """An EMAN 3d alignment LST file; rows are (tsId, index, score), the score also used as the x shift."""
+        os.makedirs(os.path.dirname(fileName), exist_ok=True)
+        with open(fileName, 'w') as f:
+            f.write('#LSX\n# fast LST format\n# 200\n')
+            for tsId, index, score in rows:
+                data = {SCORE: score, ROT_TR_MATRIX: {'__class__': 'Transform',
+                                                      MATRIX: str([1, 0, 0, score, 0, 1, 0, 0, 0, 0, 1, 0])}}
+                f.write('%i\t%s\t%s\n' % (index, join(PARTICLES_3D_DIR, '%s__tomobox.hdf' % tsId), json.dumps(data)))
+
+    @staticmethod
+    def _results(particles):
+        """{(tsId, index): (score, x shift)} of a set of particles."""
+        return {(p.getTsId(), p.getIndex()): (round(p.getEmanScore(), 3),
+                                              round(p.getTransform(convention=TR_EMAN).getMatrix()[0, 3], 3))
+                for p in particles}
+
+    def testARefinementGivesEachParticleItsOwnAlignment(self):
+        lstFn = join(self.dataDir, 'aliptcls3d_01_00.lst')
+        # EMAN writes them sorted by stack, not in the order of the input set
+        self._writeLst(lstFn, [('ts_03', 0, 3.0), ('ts_54', 0, 5.0), ('ts_54', 1, 6.0)])
+        outParticles = EmanSetOfParticles(filename=self._newSetFile('out'))
+
+        EmanLstReader.align3dLst2Scipion(lstFn, self._particles(), outParticles)
+
+        self.assertEqual(self._results(outParticles), {('ts_03', 0): (3.0, 3.0), ('ts_54', 0): (5.0, 5.0),
+                                                       ('ts_54', 1): (6.0, 6.0)})
+
+    def _multiRefinement(self, classRows):
+        prot = self.proj.newProtocol(EmanProtMultiRefinementNew, nIter=2)
+        particles = self._particles()
+        getattr(prot, IN_SUBTOMOS).copy(self._publish(particles))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot.inParticles = getattr(prot, IN_SUBTOMOS).get()
+        prot.numClasses = len(classRows)
+        for classId, rows in enumerate(classRows):
+            self._writeLst(prot.getAlign3dFile(classId), rows)
+        prot.createOutputStep()
+        return prot
+
+    def testAMultiRefinementPutsEachParticleInItsClassWithItsAlignment(self):
+        # EMAN classes are numbered from 0, one LST file per class
+        prot = self._multiRefinement([[('ts_03', 0, 3.0), ('ts_54', 1, 6.0)], [('ts_54', 0, 5.0)]])
+
+        classes = getattr(prot, EmanMultiRefineNewOutputs.classes.name)
+        members = {cls.getObjId(): self._results(cls) for cls in classes.iterItems()}
+        self.assertEqual(members, {1: {('ts_03', 0): (3.0, 3.0), ('ts_54', 1): (6.0, 6.0)},
+                                   2: {('ts_54', 0): (5.0, 5.0)}})
+
+    def testAMultiRefinementWithASingleClassKeepsEveryParticle(self):
+        prot = self._multiRefinement([[('ts_03', 0, 3.0), ('ts_54', 0, 5.0), ('ts_54', 1, 6.0)]])
+
+        classes = getattr(prot, EmanMultiRefineNewOutputs.classes.name)
+        self.assertEqual([cls.getSize() for cls in classes.iterItems()], [3])
+
+
+class TestEmanTsAlignAndTomoRecSteps(SyntheticInputsTest):
+    """Steps of the TS alignment and tomogram reconstruction, with EMAN simulated: e2tomogram.py writes the
+    alignment json and tomograms/<tsId>__bin2.hdf, whose header sampling rate is 2."""
+
+    def setUp(self):
+        super().setUp()
+        self.emanFails = set()
+
+    def _newProt(self, tsIds=('TS_01', 'TS_02'), **kwargs):
+        params = dict(doAlignment=True, doRec=True)
+        params.update(kwargs)
+        prot = self.proj.newProtocol(EmanProtTsAlignTomoRec, **params)
+        prot.inputTS.copy(self._tsSet('input', {tsId: 3 for tsId in tsIds}, aligned=True))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._insertAllSteps = mock.Mock()  # Only to keep the step list out of these tests
+        return prot
+
+    def _runJob(self, prot):
+        def runJob(program, args, cwd=None, **kwargs):
+            if 'e2tomogram' in program:
+                tsFile = args.split()[0]
+                tsId = basename(tsFile)[:-4]
+                if tsId in self.emanFails:
+                    raise Exception('e2tomogram failed')
+                with open(join(prot.getInfoDir(), '%s_info.json' % tsId), 'w') as f:
+                    jsonModule.dump({ALI_LOSS: [0.1] * 3, TLT_PARAMS: [[1, 2, 0, a, 0] for a in (-3, 0, 3)]}, f)
+                with mrcfile.new(prot._getExtraPath(TOMOGRAMS_DIR, '%s__bin2.hdf' % tsId), overwrite=True) as mrc:
+                    mrc.set_data(np.zeros((4, 8, 8), dtype=np.float32))
+            else:  # A conversion: write the output file
+                inFn, outFn = args.split()[:2]
+                outFn = outFn if os.path.isabs(outFn) or cwd is None else join(cwd, outFn)
+                with mrcfile.new(outFn, overwrite=True) as mrc:
+                    mrc.set_data(np.zeros((4, 8, 8), dtype=np.float32))
+        return runJob
+
+    def _steps(self, prot):
+        steps = []
+
+        def insert(func, *args, **kwargs):
+            steps.append((func, args))
+            return len(steps)
+
+        with mock.patch.object(prot, '_insertFunctionStep', side_effect=insert):
+            type(prot)._insertAllSteps(prot)
+        return steps
+
+    def _run(self, prot, tsId=None, skip=()):
+        """Run the steps (of tsId only, when given), as scheduled."""
+        with mock.patch.object(prot, 'runJob', side_effect=self._runJob(prot)), \
+                mock.patch.object(tsAlignModule, 'EmanHdf5Handler', return_value=mock.Mock(getSamplingRate=lambda: 2.0)):
+            for func, args in self._steps(prot):
+                if func.__name__ == 'closeOutputSetsStep' and tsId is not None:
+                    continue
+                if tsId is not None and (args[0] if isinstance(args[0], str) else args[0].tsId) != tsId:
+                    continue
+                if func.__name__ not in skip:
+                    func(*args)
+
+    @staticmethod
+    def _published(prot, name):
+        output = getattr(prot, name, None)
+        return sorted(item.getTsId() for item in output) if output else []
+
+    def testATiltSeriesWithoutResultsFailsAlone(self):
+        prot = self._newProt()
+        self.emanFails = {'TS_01'}
+
+        self._run(prot)
+
+        self.assertEqual(self._published(prot, tsAlignOutputs.tiltSeries.name), ['TS_02'])
+        self.assertEqual(self._published(prot, tsAlignOutputs.tomograms.name), ['TS_02'])
+        self.assertEqual(self._published(prot, TS_ALIGN_FAILED), ['TS_01'])
+
+    def testARepeatedOutputStepPublishesOnce(self):
+        prot = self._newProt(tsIds=['TS_01'])
+        self._run(prot, 'TS_01')
+
+        self._run(prot, 'TS_01', skip=('convertTsStep', 'emanStep', 'convertOutputStep'))  # Output step run again
+
+        self.assertEqual(self._published(prot, tsAlignOutputs.tiltSeries.name), ['TS_01'])
+        self.assertEqual(self._published(prot, tsAlignOutputs.tomograms.name), ['TS_01'])
+
+    def testWhatWasPublishedSurvivesAContinue(self):
+        prot = self._newProt()
+        self._run(prot, 'TS_01')
+
+        # Continue loads the run as it was stored
+        stored = self.proj.getProtocol(prot.getObjId())
+
+        self.assertEqual(self._published(stored, tsAlignOutputs.tiltSeries.name), ['TS_01'])
+        self.assertEqual(self._published(stored, tsAlignOutputs.tomograms.name), ['TS_01'])
+
+    def testTheStepsRunFromTheirPersistedArguments(self):
+        prot = self._newProt(tsIds=['TS_01'])
+
+        firstArgs = {func.__name__: jsonModule.loads(FunctionStep(func, func.__name__, *args).argsStr.get())[0]
+                     for func, args in self._steps(prot) if args}
+
+        self.assertEqual(set(firstArgs.values()), {'TS_01'}, "Some steps store objects instead of the tsId: %s" % firstArgs)
+
+    def testTheTiltAxisFromTheFormIsSetAfterAContinue(self):
+        prot = self._newProt(tsIds=['TS_01'], doAlignment=False, tiltAxisAngle=42.0)
+        self._run(prot, 'TS_01', skip=('createOutputStep',))
+
+        # Continue: a new execution where only the output step is left
+        prot = self.proj.getProtocol(prot.getObjId())
+        self._run(prot, 'TS_01', skip=('convertTsStep', 'writeData2JsonFileStep', 'emanStep', 'convertOutputStep'))
+
+        tomo = getattr(prot, tsAlignOutputs.tomograms.name).getFirstItem()
+        self.assertEqual(tomo.getAcquisition().getTiltAxisAngle(), 42.0)
+
+    def testATsIdThatStartsAnotherDoesNotTakeItsTomogram(self):
+        prot = self._newProt(tsIds=['TS_1', 'TS_10'])
+        self.emanFails = {'TS_1'}
+
+        self._run(prot)
+
+        self.assertEqual(self._published(prot, tsAlignOutputs.tomograms.name), ['TS_10'])
+        self.assertEqual(self._published(prot, TS_ALIGN_FAILED), ['TS_1'])
+
+
+class TestEmanExtractionFromTsSteps(SyntheticInputsTest):
+    """Steps of the extraction from tilt series, with EMAN simulated: e2spt_extract.py appends one particle per
+    coordinate to the stacks particles[3d]/<tsId>__tomobox.hdf (here, one line "x y z" each), e2proc3d.py unstacks
+    them into numbered files, and the 3d stack header keeps where each particle comes from."""
+    POSITIONS = [(-10, -10, -10), (10, 10, 10)]
+
+    def setUp(self):
+        super().setUp()
+        self.failing = set()
+
+    def _newProt(self, tsIds=('TS_01', 'TS_02')):
+        prot = self.proj.newProtocol(EmanProtTSExtraction, boxSize=8)
+        tsPointer = self._tsSet('ts', {tsId: 3 for tsId in tsIds}, aligned=True)
+        prot.inputTS.copy(tsPointer)
+        tomos = self._volumeSet('tomos', SetOfTomograms, Tomogram, {tsId: (64, 64, 64) for tsId in tsIds})
+        coords = SetOfCoordinates3D(filename=self._newSetFile('coords'))
+        coords.setSamplingRate(1.0)
+        coords.setBoxSize(8)
+        coords.setPrecedents(tomos)
+        mdDict, procInd = {}, 0
+        for tomo in [tomo.clone() for tomo in tomos.get()]:
+            tsCoords = []
+            for x, y, z in self.POSITIONS:
+                coord = Coordinate3D()
+                coord.setVolume(tomo)
+                coord.setPosition(x, y, z, SCIPION)
+                coord.setMatrix(np.eye(4))
+                coord.setGroupId(1)
+                coords.append(coord)
+                tsCoords.append(coord.clone())
+            tsId = tomo.getTsId()
+            mdDict[tsId] = EmanMetaData(tsId=tsId, inTomo=tomo, ts=tsPointer.get().getTiltSeriesFromTsId(tsId).clone(),
+                                        tsHdfName=join('tiltseries', tsId + '.hdf'), coords=tsCoords,
+                                        jsonFile=join(self.dataDir, tsId + '_info.json'), processingInd=procInd)
+            procInd += len(tsCoords)
+        coords.write()
+        prot.inputSubtomos.copy(self._publish(coords))
+        ctfs = SetOfCTFTomoSeries(filename=self._newSetFile('ctfs'))
+        ctfs.write()
+        prot.inputCTF.copy(self._publish(ctfs))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot.createInitEmanPrjDirs()
+        prot.mdDict = mdDict
+        prot.currentSRate, prot.currentBoxSize, prot.scaleFactor, prot.fiducialSize = 1.0, 8, 1.0, 1.0
+        return prot
+
+    def _eman(self, prot):
+        def runJob(program, args, cwd=None, **kwargs):
+            if 'e2spt_extract' in str(program):
+                tsId = next(tsId for tsId, md in prot.mdDict.items()
+                            if '/%s ' % basename(md.inTomo.getFileName()) in args + ' ')
+                if tsId in self.failing:
+                    raise Exception('e2spt_extract.py failed')
+                for stackDir in (P3D_DIR, P2D_DIR):
+                    os.makedirs(prot._getExtraPath(stackDir), exist_ok=True)
+                    with open(prot._getExtraPath(stackDir, prot._getEmanFName(tsId)), 'a') as f:  # --append
+                        for coord in prot.mdDict[tsId].coords:
+                            f.write('%s %s %s\n' % coord.getPosition(SCIPION))
+            elif '--unstacking' in args:
+                stackFn, outFn = args.split()[1:3]
+                with open(join(cwd, stackFn)) as f:
+                    n = len(f.readlines())
+                for i in range(n):
+                    with mrcfile.new(join(cwd, '%s-%s.mrc' % (outFn[:-4], str(i + 1).zfill(len(str(n))))),
+                                     overwrite=True) as mrc:
+                        mrc.set_data(np.zeros((8, 8, 8), dtype=np.float32))
+
+        class Header:
+            def __init__(handler, fileName):
+                handler.fileName = fileName
+
+            def get3dCoordsFrom3dStack(handler, scaleFactor=1, invertZ=False):
+                with open(handler.fileName) as f:
+                    return [[float(v) for v in line.split()] for line in f]
+
+            def getProjsFrom2dStack(handler, shrink=1):
+                return []
+
+        return [mock.patch.object(prot, 'runJob', side_effect=runJob),
+                mock.patch.object(tsExtractionModule, 'EmanHdf5Handler', Header),
+                mock.patch.object(tsExtractionModule, 'coords2Json'), mock.patch.object(tsExtractionModule, 'ts2Json'),
+                mock.patch.object(tsExtractionModule, 'ctfTomo2Json')]
+
+    def _run(self, prot, tsId, steps=('createExtractionEmanPrjStep', 'convertTsStep', 'writeData2JsonFileStep',
+                                      'extractParticlesStep', 'convertOutputStep', 'createOutputStep')):
+        patches = self._eman(prot)
+        for patch in patches:
+            patch.start()
+        try:
+            for step in steps:
+                getattr(prot, step)(tsId)
+        finally:
+            for patch in patches:
+                patch.stop()
+
+    @staticmethod
+    def _particles(prot):
+        """{tsId: [file of each particle]}"""
+        out = getattr(prot, tsExtractionOutputs.subtomograms.name, None)
+        result = {}
+        for particle in (out or []):
+            result.setdefault(particle.getTsId(), []).append(basename(particle.getFileName()))
+        return result
+
+    def testATiltSeriesThatFailsDoesNotStopTheOthers(self):
+        prot = self._newProt()
+        self.failing = {'TS_01'}
+
+        self._run(prot, 'TS_01')
+        self._run(prot, 'TS_02')
+        prot._closeOutputSet()
+
+        self.assertEqual(sorted(self._particles(prot)), ['TS_02'])
+
+    def testTheOutputIsOpenUntilItIsClosed(self):
+        prot = self._newProt()
+        self._run(prot, 'TS_01')
+
+        self.assertTrue(getattr(prot, tsExtractionOutputs.subtomograms.name).isStreamOpen(),
+                        "Consumers would take the particles of TS_01 as all there is.")
+        self._run(prot, 'TS_02')
+        prot._closeOutputSet()
+        self.assertTrue(getattr(prot, tsExtractionOutputs.subtomograms.name).isStreamClosed())
+
+    def testExtractingAgainDoesNotDuplicateParticles(self):
+        prot = self._newProt(tsIds=['TS_01'])
+        self._run(prot, 'TS_01', steps=('createExtractionEmanPrjStep', 'convertTsStep', 'writeData2JsonFileStep',
+                                         'extractParticlesStep'))
+
+        self._run(prot, 'TS_01', steps=('extractParticlesStep', 'convertOutputStep', 'createOutputStep'))
+
+        self.assertEqual(len(self._particles(prot)['TS_01']), 2)
+
+    def testARepeatedOutputStepPublishesOnce(self):
+        prot = self._newProt(tsIds=['TS_01'])
+        self._run(prot, 'TS_01')
+
+        self._run(prot, 'TS_01', steps=('createOutputStep',))
+
+        self.assertEqual(len(self._particles(prot)['TS_01']), 2)
+
+    def testATsIdThatStartsAnotherKeepsItsOwnParticles(self):
+        prot = self._newProt(tsIds=['TS_1', 'TS_10'])
+
+        self._run(prot, 'TS_10')
+        self._run(prot, 'TS_1')
+
+        self.assertEqual(self._particles(prot)['TS_1'], ['TS_1__tomobox-1.mrc', 'TS_1__tomobox-2.mrc'])
+
+    def testTheStepsRunFromTheirPersistedArguments(self):
+        prot = self._newProt(tsIds=['TS_01'])
+        steps = []
+
+        def insert(func, *args, **kwargs):
+            steps.append((func, args))
+            return len(steps)
+
+        with mock.patch.object(prot, '_initialize', return_value=prot.mdDict), \
+                mock.patch.object(prot, '_insertFunctionStep', side_effect=insert):
+            prot._insertAllSteps()
+
+        firstArgs = {func.__name__: jsonModule.loads(FunctionStep(func, func.__name__, *args).argsStr.get())[0]
+                     for func, args in steps if args}
+        self.assertEqual(set(firstArgs.values()), {'TS_01'}, "Some steps store objects instead of the tsId: %s" % firstArgs)
+
+
+class TestEmanEstimateCtfSteps(SyntheticInputsTest):
+    """Steps of the CTF estimation, with EMAN simulated: e2spt_tomoctf.py writes defocus and phase into the json
+    of each tilt series."""
+
+    def setUp(self):
+        super().setUp()
+        self.failing = set()
+
+    def _newProt(self, tsIds=('TS_01', 'TS_02')):
+        prot = self.proj.newProtocol(EmanProtEstimateCTF)
+        prot.inputTS.copy(self._tsSet('ts', {tsId: 3 for tsId in tsIds}, aligned=True))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def _steps(self, prot):
+        steps = []
+
+        def insert(func, *args, **kwargs):
+            steps.append((func, args))
+            return len(steps)
+
+        with mock.patch.object(prot, '_insertFunctionStep', side_effect=insert):
+            prot._insertAllSteps()
+        return steps
+
+    def _run(self, prot):
+        def runJob(program, args, cwd=None, **kwargs):
+            if 'tomoctf' in str(program):
+                tsId = basename(args.split()[0])[:-4]
+                if tsId in self.failing:
+                    raise Exception('e2spt_tomoctf.py failed')
+                with open(join(prot.getInfoDir(), '%s_info.json' % tsId), 'w') as f:
+                    jsonModule.dump({'defocus': [1.0, 2.0, 3.0], 'phase': [0, 0, 0]}, f)
+
+        with mock.patch.object(prot, 'runJob', side_effect=runJob), mock.patch.object(estimateCtfModule, 'ts2Json'):
+            for func, args in self._steps(prot):
+                func(*args)
+
+    def testATiltSeriesWhoseEstimationFailsDoesNotStopTheOthers(self):
+        prot = self._newProt()
+        self.failing = {'TS_01'}
+
+        self._run(prot)
+
+        ctfs = getattr(prot, prot._possibleOutputs.CTFs.name)
+        self.assertEqual({ctf.getTsId(): [round(c.getDefocusU()) for c in ctf] for ctf in ctfs},
+                         {'TS_02': [10000, 20000, 30000]})
+
+    def testTheStepsRunFromTheirPersistedArguments(self):
+        prot = self._newProt(tsIds=['TS_01'])
+
+        stored = [jsonModule.loads(FunctionStep(func, func.__name__, *args).argsStr.get())
+                  for func, args in self._steps(prot)]
+
+        self.assertTrue(all(args in ([], ['TS_01']) for args in stored),
+                        "Some steps store objects instead of the tsId: %s" % stored)
+
+
+class TestEmanRefinementChecks(SyntheticInputsTest):
+    """What the new refinements check before running EMAN, and how they build its command."""
+
+    def _volume(self, name):
+        fn = join(self.dataDir, name)
+        with mrcfile.new(fn, overwrite=True) as mrc:
+            mrc.set_data(np.zeros((8, 8, 8), dtype=np.float32))
+        return fn
+
+    def _particles(self, previousRefinement=False):
+        particles = EmanSetOfParticles(filename=self._newSetFile('particles'))
+        particles.setSamplingRate(1.0)
+        fn = self._volume('ptcl.mrc')
+        particle = EmanParticle(stack3dHdf=fn)
+        particle.setLocation(fn)
+        particle.setSamplingRate(1.0)
+        particle.setTransform(Transform(np.eye(4)))
+        particles.append(particle)
+        if previousRefinement:
+            particles.setAli2dLstFile('aliptcls2d_01.lst')
+            particles.setAli3dLstFile('aliptcls3d_01.lst')
+        particles.write()
+        return self._publish(particles)
+
+    def _reference(self, halves=False, volumeClass=AverageSubTomogram):
+        ref = volumeClass(location=self._volume('ref.mrc'))
+        ref.setSamplingRate(1.0)
+        if halves:
+            ref.setHalfMaps([self._volume('ref_even.mrc'), self._volume('ref_odd.mrc')])
+        return self._publish(ref)
+
+    def _newProt(self, protClass, particles, ref=None, **kwargs):
+        prot = self.proj.newProtocol(protClass, **kwargs)
+        getattr(prot, IN_SUBTOMOS).copy(particles)
+        if ref:
+            getattr(prot, REF_VOL).copy(ref)
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def testPIterationsAreCountedWithTheirRepetitions(self):
+        prot = self._newProt(EmanProtTomoRefinementNew, self._particles(), iters='p12,t,r')
+
+        self.assertEqual(prot._getNoPIters(), 12, "The alignments would be read from the file of another iteration.")
+
+    def testARefinementWithoutPIterationsIsRejected(self):
+        prot = self._newProt(EmanProtTomoRefinementNew, self._particles(), self._reference(), iters='t,r')
+
+        self.assertTrue(any("'p'" in msg for msg in prot._validate()))
+
+    def testContinuingARefinementNeedsAReferenceWithHalves(self):
+        particles = self._particles(previousRefinement=True)
+        prot = self._newProt(EmanProtTomoRefinementNew, particles, self._reference(halves=False))
+
+        self.assertTrue(any('even/odd' in msg for msg in prot._validate()))
+        prot = self._newProt(EmanProtTomoRefinementNew, particles, self._reference(halves=True))
+        self.assertFalse(any('even/odd' in msg for msg in prot._validate()))
+
+    def testAMultiRefinementAcceptsASingleVolumeAsReference(self):
+        prot = self._newProt(EmanProtMultiRefinementNew, self._particles(), self._reference(volumeClass=Volume),
+                             nClasses=0)
+
+        self.assertEqual((prot.getNoRefs(), len(prot.getReferenceFiles())), (1, 1))
+        self.assertEqual(prot._validate(), [])
+
+    def testAMultiRefinementPassesTheExtraParametersToEman(self):
+        prot = self._newProt(EmanProtMultiRefinementNew, self._particles(), self._reference(), extraParams='--foo 7')
+        prot.refFiles = None
+
+        self.assertIn('--foo 7', prot._genRefineMultiCmd())

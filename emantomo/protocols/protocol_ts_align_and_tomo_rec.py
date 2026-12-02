@@ -21,11 +21,12 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
+import functools
 import glob
 import logging
 from enum import Enum
 from os import remove
-from os.path import join, basename, exists
+from os.path import join, exists
 from typing import List
 import numpy as np
 import emantomo
@@ -43,7 +44,7 @@ from pyworkflow.object import Set, Float
 from pyworkflow.protocol import PointerParam, BooleanParam, IntParam, FloatParam, LEVEL_ADVANCED, \
     EnumParam, StringParam, GT, LE
 from pwem.protocols import EMProtocol
-from pyworkflow.utils import makePath, createLink, Message, redStr
+from pyworkflow.utils import makePath, createLink, Message, redStr, removeBaseExt, cleanPath, cyanStr
 from tomo.objects import SetOfTiltSeries, SetOfTomograms, TiltSeries, Tomogram
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,26 @@ class outputObjects(Enum):
     tomograms = SetOfTomograms
 
 
+OUTPUT_TS_FAILED_NAME = 'FailedTiltSeries'
+# The steps return one file here as their result file. On Continue, pyworkflow keeps a finished step
+# finished only while its result files exist, so removing the ones of a tilt series that failed makes its
+# steps run again.
+STEP_RESULTS_DIR = 'STEP_RESULTS'
+# The steps of each tilt series, by the name of their result files.
+TS_STEPS = ('convert', 'json', 'eman', 'convertOutput', 'output')
+
+
+def _withStepResult(kind):
+    """ Have a step of a tilt series return its result file, whatever became of the tilt series. """
+    def decorator(func):
+        @functools.wraps(func)
+        def step(self, tsId, *args, **kwargs):
+            func(self, tsId, *args, **kwargs)
+            return self._stepResultFile('%s_%s' % (kind, tsId))
+        return step
+    return decorator
+
+
 class EmanProtTsAlignTomoRec(ProtEmantomoBase):
     """
     This protocol wraps *e2tomogram.py* EMAN2 program.
@@ -76,7 +97,8 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
     """
 
     _label = 'Alignment and reconstruction'
-    _possibleOutputs = outputObjects
+    _possibleOutputs = {**{output.name: output.value for output in outputObjects},
+                        OUTPUT_TS_FAILED_NAME: SetOfTiltSeries}
     program = "e2tomogram.py"
 
     def __init__(self, **kwargs):
@@ -240,15 +262,17 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
     # --------------------------- INSERT steps functions ----------------------
 
     def _insertAllSteps(self):
-        mdObjList = self._initialize()
-        for mdObj in mdObjList:
-            self._insertFunctionStep(self.convertTsStep, mdObj, needsGPU=False)
+        self._initialize()
+        self._prepareFailedForRetry()
+        # Only persistable arguments: Continue rebuilds the steps from them
+        for tsId in self.mdDict:
+            self._insertFunctionStep(self.convertTsStep, tsId, needsGPU=False)
             # Generate initial json file required by EMAN for the reconstruction considering a previous alignment
             if self.doRec.get() and not self.doAlignment.get():
-                self._insertFunctionStep(self.writeData2JsonFileStep, mdObj, needsGPU=False)
-            self._insertFunctionStep(self.emanStep, mdObj, needsGPU=False)
-            self._insertFunctionStep(self.convertOutputStep, mdObj, needsGPU=False)
-            self._insertFunctionStep(self.createOutputStep, mdObj, needsGPU=False)
+                self._insertFunctionStep(self.writeData2JsonFileStep, tsId, needsGPU=False)
+            self._insertFunctionStep(self.emanStep, tsId, needsGPU=False)
+            self._insertFunctionStep(self.convertOutputStep, tsId, needsGPU=False)
+            self._insertFunctionStep(self.createOutputStep, tsId, needsGPU=False)
         self._insertFunctionStep(self.closeOutputSetsStep)
 
     # --------------------------- STEPS functions -----------------------------
@@ -274,10 +298,13 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
                                           jsonFile=genJsonFileName(self.getInfoDir(), tsId),
                                           processingInd=counter))
             counter += 1
+        self.mdDict = {mdObj.tsId: mdObj for mdObj in mdObjList}
+        # Set in every execution, as the output steps use it, also when Continue only has those left
+        self.getTAxisAngle()
         return mdObjList
 
-    def writeData2JsonFileStep(self, mdObj: EmanMetaData):
-        tsId = mdObj.tsId
+    def writeData2JsonFileStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         if tsId in self.failedItems:
             return
         try:
@@ -288,8 +315,8 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
             logger.error(redStr(f'tsId = {tsId} -> ts2Json execution failed '
                                 f'with the exception -> {e}'))
 
-    def emanStep(self, mdObj: EmanMetaData):
-        tsId = mdObj.tsId
+    def emanStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         if tsId in self.failedItems:
             return
         try:
@@ -300,75 +327,70 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
             logger.error(redStr(f'tsId = {tsId} -> {self.program} execution failed '
                                 f'with the exception -> {e}'))
 
-    def convertOutputStep(self, mdObj: EmanMetaData):
-        tsId = mdObj.tsId
+    def convertOutputStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
         if tsId in self.failedItems:
             return
         try:
             # Create a link that will be the non-interpolated TS output file name
             outFile = self.getOutTsNonInterpFName(tsId)
             if not exists(outFile):
-                ts = mdObj.ts
-                inFile = ts.getFirstItem().getFileName()
-                createLink(inFile, outFile)
-                # Convert the tomogram from HDF format into MRC
-                if self.doRec.get():
-                    outFName = self.getOutTomoFName(mdObj.tsId)
-                    hdfTomo = self.getCurrentHdfFile(TOMOGRAMS_DIR, mdObj.tsId)
-                    eh = EmanHdf5Handler(hdfTomo)
-                    extraArgs = '--apix %.3f ' % eh.getSamplingRate()
-                    convertBetweenHdfAndMrc(self, hdfTomo, outFName, extraArgs=extraArgs)
-                    fixVolume(outFName)
-                else:
-                    logger.error(redStr(f'tsId = {tsId} -> Output file {outFile} was not '
-                                        f'generated. Skipping... '))
-
+                createLink(mdObj.ts.getFirstItem().getFileName(), outFile)
+            # Convert the tomogram from HDF format into MRC, unless a previous execution of this step did it
+            outFName = self.getOutTomoFName(tsId)
+            if self.doRec.get() and not exists(outFName):
+                hdfTomo = self.getCurrentHdfFile(TOMOGRAMS_DIR, tsId)
+                eh = EmanHdf5Handler(hdfTomo)
+                extraArgs = '--apix %.3f ' % eh.getSamplingRate()
+                convertBetweenHdfAndMrc(self, hdfTomo, outFName, extraArgs=extraArgs)
+                fixVolume(outFName)
         except Exception as e:
+            self.failedItems.append(tsId)
             logger.error(redStr(f'tsId = {tsId} -> Unable to convert output with exception {e}. Skipping... '))
 
-    def createOutputStep(self, mdObj):
-        # TS alignment
-        if self.doAlignment.get():
-            jsonDict = loadJson(mdObj.jsonFile)
-            aliLoss = jsonDict[ALI_LOSS]
-            alignParams = jsonDict[TLT_PARAMS]
-            self._createOutputTs(mdObj, alignParams, aliLoss)
+    def createOutputStep(self, tsId: str):
+        mdObj = self._getMd(tsId)
+        with self._lock:
+            try:
+                # Each output only once, also when this step is run again after publishing
+                # TS alignment
+                if self.doAlignment.get() and tsId not in self._getPublishedTsIds(outputObjects.tiltSeries.name):
+                    jsonDict = loadJson(mdObj.jsonFile)
+                    aliLoss = jsonDict[ALI_LOSS]
+                    alignParams = jsonDict[TLT_PARAMS]
+                    self._createOutputTs(mdObj, alignParams, aliLoss)
 
-        # Tomogram reconstruction
-        if self.doRec.get():
-            tsId = mdObj.tsId
-            eh = EmanHdf5Handler(self.getCurrentHdfFile(TOMOGRAMS_DIR, tsId))
-            tomogram = Tomogram()
-            tomogram.setFileName(self.getOutTomoFName(tsId))
-            tomogram.setSamplingRate(eh.getSamplingRate())
-            tomogram.setTsId(tsId)
-            acq = mdObj.ts.getAcquisition().clone()
-            if self._doUpdateTiltAxisAng:
-                acq.setTiltAxisAngle(self._tiltAxisAngle)
-            tomogram.setAcquisition(acq)
-            # Set default tomogram origin
-            tomogram.setOrigin(newOrigin=False)
-            outTomoSet = self.getOutputSetOfTomograms()
-            outTomoSet.append(tomogram)
-            outTomoSet.update(tomogram)
-            outTomoSet.write()
-            self._store(outTomoSet)
+                # Tomogram reconstruction
+                if self.doRec.get() and tsId not in self._getPublishedTsIds(outputObjects.tomograms.name):
+                    sRate = EmanHdf5Handler(self.getCurrentHdfFile(TOMOGRAMS_DIR, tsId)).getSamplingRate()
+                    tomogram = Tomogram()
+                    tomogram.setFileName(self.getOutTomoFName(tsId))
+                    tomogram.setSamplingRate(sRate)
+                    tomogram.setTsId(tsId)
+                    acq = mdObj.ts.getAcquisition().clone()
+                    if self._doUpdateTiltAxisAng:
+                        acq.setTiltAxisAngle(self._tiltAxisAngle)
+                    tomogram.setAcquisition(acq)
+                    # Set default tomogram origin
+                    tomogram.setOrigin(newOrigin=False)
+                    outTomoSet = self.getOutputSetOfTomograms(sRate)
+                    outTomoSet.append(tomogram)
+                    outTomoSet.update(tomogram)
+                    outTomoSet.write()
+                    self._store(outTomoSet)
+            except Exception as e:
+                # One tilt series failing must not take the whole run down, nor vanish from the outputs
+                logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}.'))
+                self._addToFailedTs(mdObj.ts)
 
     def closeOutputSetsStep(self):
-        outTsSet = getattr(self, self._possibleOutputs.tiltSeries.name, None)
-        outTomoSet = getattr(self, self._possibleOutputs.tomograms.name, None)
+        # Closed in any case: an open output keeps its consumers waiting
+        self._closeOutputSet()
         outPutDict = {}
-        # TS alignment
         if self.doAlignment.get():
-            outTsSet = self.getOutputSetOfTs()
-            outTsSet.setStreamState(Set.STREAM_CLOSED)
-            outPutDict[outputObjects.tiltSeries.name] = outTsSet
-
-        # Tomogram reconstruction
+            outPutDict[outputObjects.tiltSeries.name] = None
         if self.doRec.get():
-            outTomoSet = self.getOutputSetOfTomograms()
-            outTomoSet.setStreamState(Set.STREAM_CLOSED)
-            outPutDict[outputObjects.tomograms.name] = outTomoSet
+            outPutDict[outputObjects.tomograms.name] = None
 
         # Remove HDF files if requested
         # Delete de HDF files if requested
@@ -379,13 +401,6 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
             for hdfFile in tsHdfs + tomoHdfs:
                 remove(hdfFile)
 
-        # Define outputs and relations
-        self._defineOutputs(**outPutDict)
-        if self.doAlignment.get():
-            self._defineSourceRelation(self.inputTS.get(), outTsSet)
-        if self.doRec.get():
-            self._defineSourceRelation(self.inputTS.get(), outTomoSet)
-
         # Check if any output was generated before finishing the execution
         failedOutputList = []
         for attr in outPutDict.keys():
@@ -395,10 +410,59 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
         if failedOutputList:
             raise Exception(f'No output/s {failedOutputList} were generated. Please check the '
                             f'Output Log > run.stdout and run.stderr')
+        return self._stepResultFile('close')
+
+    convertTsStep = _withStepResult('convert')(ProtEmantomoBase.convertTsStep)
+    writeData2JsonFileStep = _withStepResult('json')(writeData2JsonFileStep)
+    emanStep = _withStepResult('eman')(emanStep)
+    convertOutputStep = _withStepResult('convertOutput')(convertOutputStep)
+    createOutputStep = _withStepResult('output')(createOutputStep)
+
+    # --------------------------- Continue -----------------------------------
+    def _stepResultPath(self, name: str) -> str:
+        return self._getExtraPath(STEP_RESULTS_DIR, '%s.TXT' % name)
+
+    def _stepResultFile(self, name: str) -> str:
+        """ The result file of a step: Continue runs the step again once it is removed. """
+        makePath(self._getExtraPath(STEP_RESULTS_DIR))
+        path = self._stepResultPath(name)
+        open(path, 'a').close()
+        return path
+
+    def _doneTsIds(self) -> set:
+        """ The tilt series in every output this run produces. """
+        doneTsIds = None
+        for enabled, outputName in ((self.doAlignment.get(), outputObjects.tiltSeries.name),
+                                    (self.doRec.get(), outputObjects.tomograms.name)):
+            if enabled:
+                tsIds = self._getPublishedTsIds(outputName)
+                doneTsIds = tsIds if doneTsIds is None else doneTsIds & tsIds
+        return doneTsIds or set()
+
+    def _prepareFailedForRetry(self):
+        """ Have Continue process again the tilt series that failed (or were not published everywhere).
+
+        pyworkflow does not run a finished step again, so their steps, and the closing one, lose their
+        result files. The failed output is dropped and made again with whatever fails this time, so it
+        never lists a tilt series processed well since. """
+        failedTs = getattr(self, OUTPUT_TS_FAILED_NAME, None)
+        if failedTs is not None:
+            logger.info(cyanStr(f'{OUTPUT_TS_FAILED_NAME}: processing again what failed before'))
+            self.deleteOutput(failedTs)
+
+        doneTsIds = self._doneTsIds()
+        retried = [tsId for tsId in self.mdDict if tsId not in doneTsIds
+                   and any(exists(self._stepResultPath('%s_%s' % (kind, tsId))) for kind in TS_STEPS)]
+
+        for tsId in retried:
+            cleanPath(*[self._stepResultPath('%s_%s' % (kind, tsId)) for kind in TS_STEPS])
+
+        if retried:
+            cleanPath(self._stepResultPath('close'))
 
     # --------------------------- INFO functions --------------------------------
     def _validate(self):
-        errMsg = []
+        errMsg = super()._validate()
         if not self.doAlignment.get() and not self.doRec.get():
             errMsg.append('No TS alignment nor tomogram reconstruction selected!')
         return errMsg
@@ -420,9 +484,9 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
         return ' '.join(cmd)
 
     # --------------------------- TS alignment UTILS functions ----------------------------
-    def _getTsFile(self, tsId):
-        tsFile = glob.glob(self._getExtraPath(TS_DIR, '%s*' % tsId))[0]
-        return join(TS_DIR, basename(tsFile))
+    @staticmethod
+    def _getTsFile(tsId):
+        return join(TS_DIR, f'{tsId}.hdf')  # Written by convertTsStep
 
     def getTAxisAngle(self):
         """The tilt axis angles is expected to be in the metadata at this point, but the user can introduce it manually
@@ -464,27 +528,29 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
         if outTsSet:
             outTsSet.enableAppend()
         else:
-            outTsSet = SetOfTiltSeries.create(self._getPath(), template='tiltseries')
+            outTsSet = SetOfTiltSeries.create(self._getPath(), prefix='tiltseries')
             outTsSet.copyInfo(inTs)
             alignment = ALIGN_2D
 
             outTsSet.setAlignment(alignment)
             outTsSet.setStreamState(Set.STREAM_OPEN)
-            self.setTiltSeries(outTsSet)
+            # Defined as soon as it exists, so a Continue keeps what was published
+            self._defineOutputs(**{outputObjects.tiltSeries.name: outTsSet})
+            self._defineSourceRelation(self.inputTS, outTsSet)
 
         return outTsSet
 
     def getTiltSeries(self):
-        return self.getObjByName(outputObjects.tiltSeries.name)
+        return getattr(self, outputObjects.tiltSeries.name, None)
 
     def setTiltSeries(self, tsSet):
         setattr(self, outputObjects.tiltSeries.name, tsSet)
 
     def _createOutputTs(self, mdObj, alignParams, aliLoss):
-        outTsSet = self.getOutputSetOfTs()
         tiltSeries = self._createCurrentOutTs(mdObj)
-        outTsSet.append(tiltSeries)
         outFileName = self.getOutTsNonInterpFName(mdObj.tsId)
+        # Every tilt image is built before anything is published
+        outTis = []
         for idx, ti in enumerate(mdObj.ts.iterItems()):
             outTi = ti.clone()
             transform = Transform()
@@ -499,9 +565,12 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
             outTi.setTiltAngle(tiltAngleRefined)
             offTiltAngle = curerntAlignParams[4]
             setattr(outTi, EMAN_OFF_TILT_AXIS, Float(offTiltAngle))  # Extended parameter
-            # Append the current tilt image to the corresponding tilt series
-            tiltSeries.append(outTi)
+            outTis.append(outTi)
 
+        outTsSet = self.getOutputSetOfTs()
+        outTsSet.append(tiltSeries)
+        for outTi in outTis:
+            tiltSeries.append(outTi)
         outTsSet.update(tiltSeries)
         outTsSet.write()
         self._store(outTsSet)
@@ -564,21 +633,49 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
     # def _getOutTomoName(self, tsId):
     #     return glob.glob(self._getExtraPath(TOMOGRAMS_DIR, '%s*.mrc' % tsId))[0]
 
-    def getOutputSetOfTomograms(self):
+    def getOutputSetOfTomograms(self, sRate: float = None):
+        """ :param sRate: sampling rate of the tomograms, from the header of the HDF written by EMAN. """
         outTomograms = self.getTomograms()
         if outTomograms:
             outTomograms.enableAppend()
             tomograms = outTomograms
         else:
-            tomograms = SetOfTomograms.create(self._getPath(), template='tomograms%s.sqlite')
+            tomograms = SetOfTomograms.create(self._getPath(), prefix='tomograms')
             tomograms.copyInfo(self.inputTS.get())
-            # Get the sampling rate from the header of a HDF file present in the tomograms directory
-            eh = EmanHdf5Handler(glob.glob(join(self.getTomogramsDir(), '*.hdf'))[0])
-            tomograms.setSamplingRate(eh.getSamplingRate())
+            tomograms.setSamplingRate(sRate)
             tomograms.setStreamState(Set.STREAM_OPEN)
-            self.setTomograms(tomograms)
+            # Defined as soon as it exists, so a Continue keeps what was published
+            self._defineOutputs(**{outputObjects.tomograms.name: tomograms})
+            self._defineSourceRelation(self.inputTS, tomograms)
 
         return tomograms
+
+    def _getPublishedTsIds(self, outputName: str) -> set:
+        output = getattr(self, outputName, None)
+        return set(output.getTSIds()) if output else set()
+
+    def _addToFailedTs(self, ts: TiltSeries) -> None:
+        """ Register the input tilt series ts in the failed output, once. """
+        tsId = ts.getTsId()
+        if tsId in self._getPublishedTsIds(OUTPUT_TS_FAILED_NAME):
+            return
+        failedTs = getattr(self, OUTPUT_TS_FAILED_NAME, None)
+        if failedTs:
+            failedTs.enableAppend()
+        else:
+            failedTs = SetOfTiltSeries.create(self._getPath(), prefix='tiltseriesFailed')
+            failedTs.copyInfo(self.inputTS.get())
+            failedTs.setStreamState(Set.STREAM_OPEN)
+            self._defineOutputs(**{OUTPUT_TS_FAILED_NAME: failedTs})
+            self._defineSourceRelation(self.inputTS, failedTs)
+        tiltImages = [ti.clone() for ti in ts.iterItems()]
+        newTs = ts.clone()
+        failedTs.append(newTs)
+        for ti in tiltImages:
+            newTs.append(ti)
+        failedTs.update(newTs)
+        failedTs.write()
+        self._store(failedTs)
 
     def getTomograms(self):
         return getattr(self, outputObjects.tomograms.name, None)
@@ -587,7 +684,10 @@ class EmanProtTsAlignTomoRec(ProtEmantomoBase):
         setattr(self, outputObjects.tomograms.name, tomoSet)
 
     def getCurrentHdfFile(self, dirName, tsId):
-        return glob.glob(self._getExtraPath(dirName, tsId + '*.hdf'))[0]
+        """ The HDF file of tsId in dirName: <tsId>.hdf, or <tsId>__<suffix>.hdf as EMAN names them (e.g. __bin4),
+        never the one of another tsId that starts the same (TS_1 and TS_10). """
+        return [fn for fn in glob.glob(self._getExtraPath(dirName, tsId + '*.hdf'))
+                if removeBaseExt(fn) == tsId or removeBaseExt(fn).startswith(tsId + '__')][0]
 
     @staticmethod
     def _genTrMatrixFromEmanAlign(alignParams):
