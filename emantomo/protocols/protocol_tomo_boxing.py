@@ -60,8 +60,8 @@ class EmanProtTomoBoxing(ProtTomoPicking):
     # --------------------------- INSERT steps functions ----------------------
     def _insertAllSteps(self):
         self._initialize()
-        # Copy input coordinates to Extra Path
-        if self.inputCoordinates.get():
+        # Copy input coordinates to Extra Path, if the user chose to modify them (the hidden pointer keeps its value)
+        if self.selection.get() == 0 and self.inputCoordinates.get():
             self._insertFunctionStep(self.copyInputCoords)
         # Launch Boxing GUI
         self._insertFunctionStep(self.launchBoxingGUIStep, interactive=True)

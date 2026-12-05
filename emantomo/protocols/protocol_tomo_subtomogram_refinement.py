@@ -25,8 +25,9 @@
 # *
 # **************************************************************************
 import enum
-from glob import glob
+import json
 import re
+from glob import glob
 from os import remove
 from os.path import abspath, basename, join
 from pwem.objects import SetOfFSCs
@@ -158,6 +159,7 @@ class EmanProtTomoRefinement(ProtEmantomoBase):
     # --------------- STEPS functions -----------------------
     def _initialize(self):
         self.whole3dStack = self._getExtraPath(SUBTOMOGRAMS_DIR, 'whole3dstack.hdf')
+        self.refFileOut = self._getExtraPath('refVol.hdf')
         if self.useAlign.get():
             self.alignType = emcts.ALIGN_3D
         else:
@@ -166,24 +168,29 @@ class EmanProtTomoRefinement(ProtEmantomoBase):
     def convertInputStep(self):
         inSubtomos = self.inputSetOfSubTomogram.get()
         storePath = self._getExtraPath(SUBTOMOGRAMS_DIR)
+        # A previous execution of this step may have left part of the stacks: they are appended to
+        pwutils.cleanPath(storePath)
         pwutils.makePath(storePath)
-        writeSetOfSubTomograms(inSubtomos, storePath, alignType=self.alignType)
+        # Only the particles of the set, also when their HDF files hold more
+        stackOrder = writeSetOfSubTomograms(inSubtomos, storePath, linkHdf=False, alignType=self.alignType)
 
         # Fix the sampling rate as it might be set wrong
         sampling_rate = inSubtomos.getSamplingRate()
         program = emantomo.Plugin.getProgram('e2proc3d.py')
-        for file in sorted(glob(join(storePath, '*.hdf'))):  # It's critical that the HDF stack keep the sqlite order
-            # to later generate the output correctly in terms of transformation matrix assignment
-
+        wholeStackOrder = []
+        for file in sorted(stackOrder):
             # Bypass the problematic lst generation with this classical approach by making one HDF file containing all
             # the particles from all the tomograms
             args = "--apix %f %s %s --append" % (sampling_rate, file, self.whole3dStack)
             self.runJob(program, args)
             remove(file)
+            wholeStackOrder.extend(stackOrder[file])
+        # EMAN numbers its results by position in the whole stack: which particle is at each one is kept to match them
+        with open(self._getStackOrderFile(), 'w') as f:
+            json.dump(wholeStackOrder, f)
 
         # The same with the reference volume
         self.refFileIn = self.inputRef.get().getFileName()
-        self.refFileOut = self._getExtraPath('refVol.hdf')
         if self.refFileIn.endswith('.mrc'):
             args = "--apix %f %s %s" % (sampling_rate, self.refFileIn, self.refFileOut)
             self.runJob(program, args)
@@ -234,7 +241,9 @@ class EmanProtTomoRefinement(ProtEmantomoBase):
         outputSetOfSubTomograms = self._createSet(SetOfSubTomograms, 'subtomograms%s.sqlite', "particles")
         outputSetOfSubTomograms.copyInfo(inputSetOfSubTomograms)
         outputSetOfSubTomograms.setCoordinates3D(inputSetOfSubTomograms.getCoordinates3D())
-        updateSetOfSubTomograms(inputSetOfSubTomograms, outputSetOfSubTomograms, particleParams)
+        with open(self._getStackOrderFile()) as f:
+            stackOrder = json.load(f)
+        updateSetOfSubTomograms(inputSetOfSubTomograms, outputSetOfSubTomograms, particleParams, stackOrder=stackOrder)
         # Output 3: FSCs
         fscs= self._createSet(SetOfFSCs, 'fsc%s.sqlite', "")
         fscMasked = self.getLastFromOutputPath('fsc_masked_\d+.txt')
@@ -280,6 +289,9 @@ class EmanProtTomoRefinement(ProtEmantomoBase):
         args = "--apix %f %s %s" % (self.inputSetOfSubTomogram.get().getSamplingRate(),
                                     lastImage, mrcName)
         self.runJob(program, args)
+
+    def _getStackOrderFile(self):
+        return self._getExtraPath(SUBTOMOGRAMS_DIR, 'whole3dstack_order.json')
 
     def getAverageFn(self):
         return self._getExtraPath("Average_refined.mrc")

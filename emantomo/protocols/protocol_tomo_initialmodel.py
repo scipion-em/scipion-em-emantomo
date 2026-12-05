@@ -190,8 +190,7 @@ class EmanProtTomoInitialModel(EMProtocol, ProtTomoBase):
         sRate = self.particles.get().getSamplingRate()
         program = emantomo.Plugin.getProgram('e2proc3d.py')
         volumeFileHdf = self._getExtraPath(INIT_MODEL_DIR, INIR_MODEL_NAME_OLD)
-        self.volumeFileMrc = self._getExtraPath(replaceBaseExt(volumeFileHdf, "mrc"))
-        args = "%s %s --apix=%f" % (volumeFileHdf, self.volumeFileMrc, sRate)
+        args = "%s %s --apix=%f" % (volumeFileHdf, self._getVolumeFileMrc(), sRate)
         self.runJob(program, args)
 
         # # 2) Subtomograms
@@ -214,7 +213,7 @@ class EmanProtTomoInitialModel(EMProtocol, ProtTomoBase):
 
         # Output 1: Average
         averageSubTomogram = AverageSubTomogram()
-        averageSubTomogram.setFileName(self.volumeFileMrc)
+        averageSubTomogram.setFileName(self._getVolumeFileMrc())
         averageSubTomogram.setSamplingRate(particles.getSamplingRate() * downSamplingFactor)
         outputDict = {OutputsInitModel.average.name: averageSubTomogram}
 
@@ -237,6 +236,10 @@ class EmanProtTomoInitialModel(EMProtocol, ProtTomoBase):
 
     def getOutputPath(self, *args):
         return self._getExtraPath(INIT_MODEL_DIR, *args)
+
+    def _getVolumeFileMrc(self):
+        """ The initial model converted into MRC. Computed, as Continue may only have the output step left. """
+        return self._getExtraPath(replaceBaseExt(INIR_MODEL_NAME_OLD, 'mrc'))
 
     def _methods(self):
         particles = self.particles.get()
@@ -268,6 +271,8 @@ class EmanProtTomoInitialModel(EMProtocol, ProtTomoBase):
             if iDim % 2 != 0:
                 errorMsg.append('The particles dimensions must be an even number')
                 break
+        tol = 2e-03
+        inParticlesSRate = inParticles.getSamplingRate()
         if refVol:
             x, y, z = refVol.getDimensions()
             refVolDims = (x, y, z)
@@ -275,25 +280,23 @@ class EmanProtTomoInitialModel(EMProtocol, ProtTomoBase):
                 errorMsg.append(f'The dimensions of the reference volume {refVolDims} px and the particles '
                                 f'{inParticlesDims} px must be the same')
             # Check the sampling rate
-            tol = 2e-03
-            inParticlesSRate = inParticles.getSamplingRate()
             refVolSRate = refVol.getSamplingRate()
             if abs(inParticlesSRate - refVolSRate) >= tol:
                 errorMsg.append(
                     f'The sampling rate of the input particles [{inParticlesSRate} Å/pix] and the reference volume '
                     f'[{refVolSRate} Å/pix] are not equal within the specified tolerance [{tol} Å/pix].')
-            # Check the mask
-            mask = self.mask.get()
-            if mask:
-                x, y, z = mask.getDimensions()
-                maskDims = (x, y, z)
-                maskSRate = mask.getSamplingRate()
-                if inParticlesDims != maskDims:
-                    errorMsg.append(f'The dimensions of the introduced mask {maskDims} px and the particles '
-                                    f'{inParticlesDims} px must be the same')
-                if abs(inParticlesSRate - maskSRate) >= tol:
-                    errorMsg.append(
-                        f'The sampling rate of the input particles [{inParticlesSRate} Å/pix] and the mask '
-                        f'[{maskSRate} Å/pix] are not equal within the specified tolerance [{tol} Å/pix].')
+        # Check the mask, which can be given without a reference
+        mask = self.mask.get()
+        if mask:
+            x, y, z = mask.getDimensions()
+            maskDims = (x, y, z)
+            maskSRate = mask.getSamplingRate()
+            if inParticlesDims != maskDims:
+                errorMsg.append(f'The dimensions of the introduced mask {maskDims} px and the particles '
+                                f'{inParticlesDims} px must be the same')
+            if abs(inParticlesSRate - maskSRate) >= tol:
+                errorMsg.append(
+                    f'The sampling rate of the input particles [{inParticlesSRate} Å/pix] and the mask '
+                    f'[{maskSRate} Å/pix] are not equal within the specified tolerance [{tol} Å/pix].')
 
         return errorMsg

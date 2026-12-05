@@ -26,20 +26,21 @@
 import copy
 import enum
 import glob
+import json
 import logging
 import typing
-from os.path import abspath, join, basename
+from os.path import abspath, join, basename, exists
 from typing import Tuple
 import numpy as np
 from emantomo import Plugin
 from emantomo.constants import PROC_NORMALIZE
-from pyworkflow.mapper.sqlite import ID
+from emantomo.objects import EmanHdf5Handler
 from pwem.objects import Transform
 from pyworkflow import utils as pwutils
 import pyworkflow.protocol.params as params
 from pyworkflow.object import Set
 from pyworkflow.protocol import STEPS_PARALLEL
-from pyworkflow.utils import Message, yellowStr, cyanStr
+from pyworkflow.utils import Message, yellowStr, cyanStr, redStr
 from pyworkflow.utils.path import moveFile, cleanPath, cleanPattern, makePath
 from pwem.protocols import EMProtocol
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
@@ -161,7 +162,31 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
         samplingRateTomo = firstTomo.getSamplingRate()
         self.scaleFactor = samplingRateInput / samplingRateTomo
 
+    def _runTsStep(self, tsId: str, what: str, func) -> None:
+        """ Run func(tsId), unless tsId already failed in this execution. One tomogram failing must not take the whole
+        run down: it is logged and its next steps skip it. """
+        failedTsIds = self.__dict__.setdefault('_failedTsIds', set())
+        if tsId in failedTsIds:
+            return
+        try:
+            func(tsId)
+        except Exception as e:
+            failedTsIds.add(tsId)
+            logger.error(redStr(f'tsId = {tsId} - {what} failed: {e}'), exc_info=e)
+
     def writeSetOfCoordinates3D(self, tsId: str):
+        self._runTsStep(tsId, 'writing the coordinates', self._writeSetOfCoordinates3D)
+
+    def extractParticles(self, tsId: str):
+        self._runTsStep(tsId, 'extracting the particles', self._extractParticles)
+
+    def convertOutput(self, tsId: str):
+        self._runTsStep(tsId, 'unstacking the particles', self._convertOutput)
+
+    def createOutputStep(self, tsId: str):
+        self._runTsStep(tsId, 'registering the particles', self._createOutput)
+
+    def _writeSetOfCoordinates3D(self, tsId: str):
         logger.info(cyanStr(f"tsId = {tsId} - Writing the coordinates of tomogram into EMAN format..."))
         inputSet = self._getSetOfCoordinates()
         tomo = self.tomosDict[tsId]
@@ -171,20 +196,23 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
         samplingRateTomo = self.getInputTomograms().getFirstItem().getSamplingRate()
         scale = samplingRateCoord / samplingRateTomo
 
-        # Iterate in order based on tomogram/Ts id
+        # One line per item, in the order the output step matches them with what EMAN boxes
         with open(self._getCoordsFile(tsId), "w") as emanCoordFile:
-            for item in inputSet.iterCoordinates(volume=tomo, orderBy=[Coordinate3D.TOMO_ID_ATTR, ID]):
+            for item in self._iterInputItems(tomo):
                 coord3D = self._getCoordinateFromItem(item)
                 xScaled = coord3D.getX(BOTTOM_LEFT_CORNER) * scale
                 yScaled = coord3D.getY(BOTTOM_LEFT_CORNER) * scale
                 zScaled = coord3D.getZ(BOTTOM_LEFT_CORNER) * scale
                 emanCoordFile.write(f"{xScaled:.3f}\t{yScaled:.3f}\t{zScaled:.3f}\n")
 
-    def extractParticles(self, tsId: str):
+    def _extractParticles(self, tsId: str):
         logger.info(cyanStr(f"tsId = {tsId} - Extracting the particles from tomogram..."))
         tomo = self.tomosDict[tsId]
         args = '%s ' % abspath(tomo.getFileName())
-        args += "--coords %s --boxsize %i" % (f'{tsId}.coords', self.boxSize.get())
+        # Its own folder, as EMAN numbers a new one in each run (e.g. of other tomograms extracted at the same time)
+        boxerDir = f'sptboxer_{tsId}'
+        cleanPattern(self._getExtraPath(boxerDir + '_*'))  # Left by a previous execution of this step
+        args += "--coords %s --boxsize %i --path %s" % (f'{tsId}.coords', self.boxSize.get(), boxerDir)
         if self.doInvert:
             args += ' --invert'
         if self.doNormalize:
@@ -193,26 +221,32 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
 
         program = Plugin.getProgram('e2spt_boxer_old.py')
         self.runJob(program, args, cwd=self._getExtraPath())
-        moveFile(self._getExtraPath(join('sptboxer_01', 'basename.hdf')),
+        moveFile(self._getExtraPath(join(f'{boxerDir}_01', 'basename.hdf')),
                  self._getExtraPath(f'{tsId}.hdf'))
-        cleanPath(self._getExtraPath("sptboxer_01"))
+        cleanPath(self._getExtraPath(f'{boxerDir}_01'))
 
-    def convertOutput(self, tsId: str):
+    def _convertOutput(self, tsId: str):
         logger.info(cyanStr(f"tsId = {tsId} - Unstacking the particles extracted from tomogram..."))
         resultsDir = self._getUnstackedResultsDir(tsId)
         makePath(resultsDir)
         coordsFile = self._getCoordsFile(tsId)
-        moveFile(coordsFile, join(resultsDir, basename(coordsFile)))
-        program = Plugin.getProgram('e2proc3d.py')
+        if exists(coordsFile):  # Not moved yet by a previous execution of this step
+            moveFile(coordsFile, join(resultsDir, basename(coordsFile)))
         hdfFile = self._getOutHdfCoordsStack(tsId)
+        if not exists(hdfFile):  # Unstacked and removed by a previous execution of this step
+            return
+        program = Plugin.getProgram('e2proc3d.py')
         args = ' --unstacking'
         args += ' %s' % hdfFile
         args += ' %s' % join(resultsDir, pwutils.replaceBaseExt(hdfFile, 'mrc'))
         args += ' --apix %.3f' % self.getOutputSamplingRate()
         self.runJob(program, args)
+        # EMAN skips the empty boxes: where each box comes from is kept, to match the particles with their items
+        with open(self._getBoxedCoordsFile(tsId), 'w') as f:
+            json.dump(EmanHdf5Handler(hdfFile).get3dCoordsFrom3dStack(), f)
         cleanPattern(hdfFile)
 
-    def createOutputStep(self, tsId: str):
+    def _createOutput(self, tsId: str):
         logger.info(cyanStr(f"tsId = {tsId} - Registering the results..."))
         tomo = self.tomosDict[tsId]
         self._registerOutput(tomo)
@@ -220,15 +254,21 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
     @retry_on_sqlite_lock(log=logger)
     def _registerOutput(self, tomo: Tomogram):
         with self._lock:
+            outSubtomos = getattr(self, self._possibleOutputs.subtomograms.name, None)
+            if outSubtomos and tomo.getFileName() in outSubtomos.getUniqueValues('_volName'):
+                # Registered by a previous execution of this step, e.g. before a Continue
+                logger.info(cyanStr(f'tsId = {tomo.getTsId()} - already in the output, skipping.'))
+                return
             outSubtomos = self._createOutputSet()
-            inCoords = self._getSetOfCoordinates()
-            coordSet = [item.clone() for item in inCoords.iterCoordinates(volume=tomo)]
-            self.readSetOfSubTomograms(tomo, outSubtomos, coordSet, self.scaleFactor)
+            items = [item.clone() for item in self._iterInputItems(tomo)]
+            self.readSetOfSubTomograms(tomo, outSubtomos, items, self.scaleFactor)
+            outSubtomos.write()
+            self._store(outSubtomos)
 
     def closeOutputSet(self):
         self._closeOutputSet()
         outSubtomos = getattr(self, self._possibleOutputs.subtomograms.name, None)
-        if outSubtomos.getSize() == 0:
+        if not outSubtomos or outSubtomos.getSize() == 0:
             raise Exception("No particles were extracted!")
 
     # --------------------------- INFO functions --------------------------------
@@ -332,12 +372,13 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
         """
         tsId = tomo.getTsId()
         logger.info(cyanStr('Registering the subtomograms from tomogram %s' % tsId))
+        # Numbered by EMAN with leading zeros: sorted, they are in the order of the boxes
         subtomoFileList = sorted(glob.glob(join(self._getUnstackedResultsDir(tsId), '*.mrc')))
-        for idx, subtomoFile in enumerate(subtomoFileList):
+        for subtomoFile, idx in self._matchBoxesWithItems(tsId, len(subtomoFileList)):
             # logger.info("Registering subtomogram %s - %s" % (counter, subtomoFile))
             subtomogram = SubTomogram()
             transform = Transform()
-            subtomogram.setLocation(subtomoFile)
+            subtomogram.setLocation(subtomoFileList[subtomoFile])
             currentItem = inputSet[idx]
             coord = self._getCoordinateFromItem(currentItem)
 
@@ -359,7 +400,7 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
             scaledShifts = scaleFactor * shifts
             trMatrix[0, 3] = scaledShifts[0] + roundCoordX - origX
             trMatrix[1, 3] = scaledShifts[1] + roundCoordY - origY
-            trMatrix[2, 3] = scaledShifts[2] + roundCoordY - origY
+            trMatrix[2, 3] = scaledShifts[2] + roundCoordZ - origZ
             #########################################################################################
 
             # transform.setMatrix(scaleTrMatrixShifts(trMatrix, scaleFactor))
@@ -367,6 +408,37 @@ class EmanProtTomoExtraction(EMProtocol, ProtTomoBase):
             subtomogram.setTransform(transform, convention=TR_SCIPION)
             subtomogram.setVolName(tomo.getFileName())
             outputSubTomogramsSet.append(subtomogram)
+
+    def _iterInputItems(self, tomo: Tomogram):
+        """ The items to extract from tomo: the subtomograms of the input set, or the coordinates. """
+        if self._isInputASetOfSubtomograms():
+            return self.inputCoordinates.get().iterSubtomos(volume=tomo)
+        return self._getSetOfCoordinates().iterCoordinates(volume=tomo)
+
+    def _matchBoxesWithItems(self, tsId: str, nBoxes: int) -> typing.List[Tuple[int, int]]:
+        """ [(position of the box in the stack, index of its item)]. EMAN boxes the coordinates file in order, but
+        skips the boxes it finds empty: each box is matched with its line by the coordinates EMAN stored with it. """
+        boxedFile = self._getBoxedCoordsFile(tsId)
+        if not exists(boxedFile):  # Converted before they were kept
+            logger.warning(yellowStr(f'tsId = {tsId} - the boxes are matched with the coordinates by position.'))
+            return [(position, position) for position in range(nBoxes)]
+        with open(boxedFile) as f:
+            boxed = [tuple(int(round(v)) for v in coords) for coords in json.load(f)]
+        with open(join(self._getUnstackedResultsDir(tsId), basename(self._getCoordsFile(tsId)))) as f:
+            written = [tuple(int(round(float(v))) for v in line.split()[:3]) for line in f]
+        matches, line = [], 0
+        for position, coords in enumerate(boxed):
+            while line < len(written) and written[line] != coords:
+                line += 1
+            if line == len(written):
+                logger.warning(yellowStr(f'tsId = {tsId} - no coordinate found for the box {position}.'))
+                break
+            matches.append((position, line))
+            line += 1
+        return matches
+
+    def _getBoxedCoordsFile(self, tsId: str) -> str:
+        return join(self._getUnstackedResultsDir(tsId), f'{tsId}_boxed_coords.json')
 
     def getOutputSamplingRate(self) -> float:
         return self.getInputTomograms().getSamplingRate()

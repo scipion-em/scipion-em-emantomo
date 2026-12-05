@@ -30,16 +30,16 @@ from typing import List, Optional
 
 import numpy as np
 from emantomo import Plugin
-from emantomo.constants import SYMMETRY_HELP_MSG, REFERENCE_NAME, TOMOGRAMS_DIR
+from emantomo.constants import SYMMETRY_HELP_MSG, REFERENCE_NAME, TOMOGRAMS_DIR, INFO_DIR
 from emantomo.convert import loadJson, readCoordinate3D
 from emantomo.protocols.protocol_base import ProtEmantomoBase, REF_VOL, IN_TOMOS
 from pwem.emlib.image.image_readers import MRCImageReader
 from pyworkflow.object import Set, String
 from pyworkflow.protocol import PointerParam, StringParam, FloatParam, LEVEL_ADVANCED, IntParam, BooleanParam, GE, LE, \
     STEPS_PARALLEL
-from pyworkflow.utils import Message, replaceExt, redStr, cyanStr
+from pyworkflow.utils import Message, replaceExt, redStr, cyanStr, makePath, createLink
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
-from tomo.objects import SetOfCoordinates3D, Tomogram
+from tomo.objects import SetOfCoordinates3D, Tomogram, Coordinate3D
 
 logger = logging.getLogger(__name__)
 
@@ -155,24 +155,28 @@ class EmanProtTemplateMatching(ProtEmantomoBase):
 
     def prepareEmanPrj(self, tsId: str):
         logger.info(cyanStr(f'tsId = {tsId}: preparing the EMAN project...'))
-        super().createInitEmanPrjDirs()
-        tomo = self.inTomosDict[tsId]
-        sRate = tomo.getSamplingRate()
-        inTomoName = tomo.getFileName()
-        # Required to ensure that the sampling rate is correct in the header, as EMAN reads and compares it
-        # with the sampling rate of the reference volume to scale the data
-        self.convertOrLink(inTomoName, tsId, TOMOGRAMS_DIR, sRate)
+        try:
+            super().createInitEmanPrjDirs()
+            tomo = self.inTomosDict[tsId]
+            sRate = tomo.getSamplingRate()
+            inTomoName = tomo.getFileName()
+            # Required to ensure that the sampling rate is correct in the header, as EMAN reads and compares it
+            # with the sampling rate of the reference volume to scale the data
+            self.convertOrLink(inTomoName, tsId, TOMOGRAMS_DIR, sRate)
+        except Exception as e:
+            # One tomogram failing must not take the whole run down: its picking finds no input and is skipped
+            logger.error(redStr(f'tsId = {tsId} --> Unable to prepare the tomogram'), exc_info=e)
+            self._addBadTsId(tsId)
 
     def templateMatchingStep(self, tsId: str):
         try:
             logger.info(cyanStr(f'tsId = {tsId}: running the template matching...'))
-            self.runJob(self.program, self._genTempMatchArgs(tsId), cwd=self._getExtraPath())
+            self.runJob(self.program, self._genTempMatchArgs(tsId), cwd=self._prepareTempMatchDir(tsId))
         except Exception as e:
             tomo = self.inTomosDict[tsId]
             logger.error(redStr(f'--------->Template matching failed for:'
                          f'\n\ttsId = {tsId}, tomoName = {tomo.getFileName()}'), exc_info=e)
-            prevMsg = '' if not self.badTsIds.get() else self.badTsIds.get()
-            self.badTsIds.set(prevMsg + f' {tsId}')
+            self._addBadTsId(tsId)
 
     def createOutputStep(self, tsId: str):
         logger.info(cyanStr(f'tsId = {tsId}: registering the picked coordinates...'))
@@ -188,12 +192,18 @@ class EmanProtTemplateMatching(ProtEmantomoBase):
             self._registerOutput(tomo, boxes)
         else:
             logger.error(redStr(f'tsId = {tsId} --> No coordinates picked ({tomoJsonFile})'))
-            prevMsg = '' if not self.zeroCoordsTsIds.get() else self.zeroCoordsTsIds.get()
-            self.zeroCoordsTsIds.set(prevMsg + f' {tsId}')
+            with self._lock:
+                prevMsg = '' if not self.zeroCoordsTsIds.get() else self.zeroCoordsTsIds.get()
+                self.zeroCoordsTsIds.set(prevMsg + f' {tsId}')
 
     @retry_on_sqlite_lock(log=logger)
     def _registerOutput(self, tomo: Tomogram, boxes: Optional[List]):
         with self._lock:
+            outCoords = getattr(self, self._possibleOutputs.coordinates.name, None)
+            if outCoords and tomo.getTsId() in outCoords.getUniqueValues(Coordinate3D.TOMO_ID_ATTR):
+                # Registered by a previous execution of this step, e.g. before a Continue
+                logger.info(cyanStr(f'tsId = {tomo.getTsId()} --> already in the output, skipping.'))
+                return
             outCoords = self.createOutputSet()
             for box in boxes:
                 newCoord = readCoordinate3D(box, tomo)
@@ -208,6 +218,21 @@ class EmanProtTemplateMatching(ProtEmantomoBase):
             raise ValueError('ERROR!!! No coordinates were registered.')
 
     # --------------------------- UTILS functions -----------------------------
+    def _addBadTsId(self, tsId: str) -> None:
+        with self._lock:  # Steps run in parallel
+            prevMsg = '' if not self.badTsIds.get() else self.badTsIds.get()
+            self.badTsIds.set(prevMsg + f' {tsId}')
+
+    def _prepareTempMatchDir(self, tsId: str) -> str:
+        """EMAN writes its score map to tmp_ccc.hdf in the working directory, so the tomograms matched in parallel
+        would write the same file and fail. Each one runs in a directory of its own, where the EMAN project's
+        tomograms and info directories and the reference are linked: the info files are still written in extra."""
+        workDir = self._getTmpPath(tsId)
+        makePath(workDir)
+        for name in (TOMOGRAMS_DIR, INFO_DIR, f'{REFERENCE_NAME}.hdf'):
+            createLink(self._getExtraPath(name), join(workDir, name))
+        return workDir
+
     def _genTempMatchArgs(self, tsId: str) -> str:
         convertedOrLinkedTomo = join(self.getTomogramsDir(), tsId + '.hdf')
         args = [f" {self._getTomoName(convertedOrLinkedTomo)}",
@@ -249,7 +274,7 @@ class EmanProtTemplateMatching(ProtEmantomoBase):
 
     # -------------------------- INFO functions -------------------------------
     def _validate(self):
-        errorMsg = []
+        errorMsg = super()._validate()
         tol = 2e-02
         inTomos = self.getAttrib(IN_TOMOS)
         reference = self.getAttrib(REF_VOL)

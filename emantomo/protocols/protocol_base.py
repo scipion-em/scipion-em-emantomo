@@ -27,6 +27,7 @@ import glob
 import logging
 import re
 from os.path import join, abspath, basename
+from typing import Union
 
 import numpy as np
 
@@ -69,6 +70,7 @@ class ProtEmantomoBase(EMProtocol, ProtTomoBase):
         self.voltage = 300.0
         self.sphAb = 2.7
         self.failedItems = []
+        self.mdDict = {}  # {tsId: EmanMetaData}, filled when the steps are inserted
 
     @staticmethod
     def _addBinThreads(form):
@@ -83,10 +85,11 @@ class ProtEmantomoBase(EMProtocol, ProtTomoBase):
                            'memory enough to load together the number of tomograms specified by Scipion threads.')
 
     # --------------------------- STEPS functions -----------------------------
-    def convertTsStep(self, mdObj: EmanMetaData):
+    def convertTsStep(self, mdObj: Union[EmanMetaData, str]):
         # The converted TS must be unbinned, because EMAN will read the sampling rate from its header. This is why
         # the TS associated to the CTF is the one considered first. Later, when generating the json, the TS alignment
         # parameters are read from the introduced TS and the shifts are scaled to at the unbinned scale
+        mdObj = self._getMd(mdObj)
         tsId = mdObj.tsId
         try:
             logger.info(cyanStr(f'Converting TS {tsId} into HDF...'))
@@ -96,6 +99,21 @@ class ProtEmantomoBase(EMProtocol, ProtTomoBase):
         except Exception as e:
             self.failedItems.append(tsId)
             logger.error(redStr(f'tsId = {tsId} -> input conversion failed with the exception -> {e}'))
+
+    def _runTsStep(self, tsId: str, what: str, func) -> None:
+        """ Run func(tsId), unless tsId already failed in this execution. One tilt series failing must not take the
+        whole run down: it is logged and its next steps skip it. """
+        if tsId in self.failedItems:
+            return
+        try:
+            func(tsId)
+        except Exception as e:
+            self.failedItems.append(tsId)
+            logger.error(redStr(f'tsId = {tsId} -> {what} failed with the exception -> {e}'), exc_info=e)
+
+    def _getMd(self, tsId: Union[EmanMetaData, str]) -> EmanMetaData:
+        """ The metadata of tsId. Steps receive the tsId, which Continue can store and give back. """
+        return tsId if isinstance(tsId, EmanMetaData) else self.mdDict[tsId]
 
     def createEmanPrjPostExtractionStep(self):
         inSubtomos = getattr(self, IN_SUBTOMOS).get()

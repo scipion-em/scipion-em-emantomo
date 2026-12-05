@@ -25,6 +25,7 @@
 # **************************************************************************
 import ast
 import json
+import logging
 from os.path import basename, join
 import numpy as np
 from emantomo.constants import PARTICLE_IND, PARTICLE_FILE, ROT_TR_MATRIX, SCORE, MATRIX, CLASS, DEFOCUS, \
@@ -34,6 +35,8 @@ from pwem.objects import Transform
 from pyworkflow.utils import removeBaseExt
 from tomo.constants import TR_EMAN
 from tomo.objects import Coordinate3D
+
+logger = logging.getLogger(__name__)
 
 
 class EmanLstReader:
@@ -99,38 +102,29 @@ class EmanLstReader:
         :param outParticles: output EmanSetOfParticles, expected to contain the set info. It will be filled here with
         the updated particles.
         """
-        if isinstance(lstFileNames, str):
-            align3dData = EmanLstReader.read3dParticles(lstFileNames)
-            for particle, alignDict in zip(inParticles, align3dData):
-                if alignDict[PARTICLE_IND]:  # Will be None for the header lines
-                    outParticle = particle.clone()
-                    outParticle.setTransform(Transform(alignDict[ROT_TR_MATRIX]), convention=TR_EMAN)
-                    outParticle.setEmanScore(alignDict[SCORE])
-                    outParticles.append(outParticle)
+        isClassification = not isinstance(lstFileNames, str)
+        align3dData = []
+        for lstFile in (lstFileNames if isClassification else [lstFileNames]):
+            align3dData.extend(EmanLstReader.read3dParticles(lstFile))
 
-        else:  # Multiple classification case. To avoid a DDBB access for each particle, the whole set is read once and
-            # structured into a list of dictionaries to carry out the particle matching
-            align3dData = []
-            IN_PARTICLE_OBJ = 'inParticleObj'
-            for lstFile in lstFileNames:
-                align3dData.extend(EmanLstReader.read3dParticles(lstFile))
-            inParticlesDicts = [{IN_PARTICLE_OBJ: particle.clone(),
-                                 PARTICLE_IND: particle.getIndex(),
-                                 PARTICLE_FILE: join(PARTICLES_3D_DIR, basename(particle.getStack3dHdf()))}
-                                for particle in inParticles]
-
-            for classId, alignDict in enumerate(align3dData):
-                # The filter() function is more efficient than using a list comprehension because it doesn’t create a
-                # new list in memory. Instead, it returns an iterator that generates the filtered values on-the-fly
-                matchingInPartDict = list(filter(lambda d:
-                                                 d.get(PARTICLE_FILE) == alignDict.get(PARTICLE_FILE) and
-                                                 d.get(PARTICLE_IND) == int(alignDict.get(PARTICLE_IND)),
-                                                 inParticlesDicts))
-                outParticle = matchingInPartDict[0].get(IN_PARTICLE_OBJ)
-                outParticle.setTransform(Transform(alignDict[ROT_TR_MATRIX]), convention=TR_EMAN)
-                outParticle.setEmanScore(alignDict[SCORE])
-                outParticle.setClassId(alignDict[CLASS])
-                outParticles.append(outParticle)
+        # EMAN lists the particles by stack and index within it, in its own order: each line is matched to its
+        # particle by both, never by position. The input is read once to avoid a query per particle
+        inParticlesDict = {(join(PARTICLES_3D_DIR, basename(particle.getStack3dHdf())), particle.getIndex()):
+                           particle.clone() for particle in inParticles}
+        missing = 0
+        for alignDict in align3dData:
+            outParticle = inParticlesDict.get((alignDict[PARTICLE_FILE], int(alignDict[PARTICLE_IND])))
+            if outParticle is None:
+                missing += 1
+                continue
+            outParticle.setTransform(Transform(alignDict[ROT_TR_MATRIX]), convention=TR_EMAN)
+            outParticle.setEmanScore(alignDict[SCORE])
+            if isClassification:
+                # EMAN numbers the classes from 0, while class 0 means unclassified in Scipion
+                outParticle.setClassId(alignDict[CLASS] + 1)
+            outParticles.append(outParticle)
+        if missing:
+            logger.warning(f'{missing} particles listed by EMAN were not found in the input particles.')
 
         return align3dData
 

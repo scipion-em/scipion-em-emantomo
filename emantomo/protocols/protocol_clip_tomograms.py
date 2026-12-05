@@ -24,17 +24,22 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
+import logging
 from enum import Enum
-from os.path import join, basename
+from os.path import join, exists, splitext
 from emantomo import Plugin
 from emantomo.constants import TOMOGRAMS_DIR
 from emantomo.protocols.protocol_base import IN_TOMOS, ProtEmantomoBase
 from pwem.convert.headers import setMRCSamplingRate
 from pwem.objects import Transform
 from pyworkflow.protocol.params import PointerParam, IntParam, GT
+from pyworkflow.object import Set
 from pyworkflow.utils import runJob, makePath, createLink
 from pyworkflow.utils.properties import Message
 from tomo.objects import SetOfTomograms, Tomogram
+
+
+logger = logging.getLogger(__name__)
 
 
 class clipTomogramsOuts(Enum):
@@ -50,7 +55,7 @@ class EmanProtTomoClip(ProtEmantomoBase):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.outSet = None
+        self.tomoDict = {}  # {tsId: input tomogram}
         self.program = None
         self.samplingRate = None
         self.tomoSizeAndCenterDict = {}
@@ -91,10 +96,12 @@ class EmanProtTomoClip(ProtEmantomoBase):
     # --------------------------- STEPS functions -----------------------------
     def _insertAllSteps(self):
         tomoList = self._initilize()
+        # Only persistable arguments: Continue rebuilds the steps from them
         for tomo in tomoList:
-            self._insertFunctionStep(self.convertInputStep, tomo)
-            self._insertFunctionStep(self.clipTomogramsStep, tomo)
-            self._insertFunctionStep(self.createOutputStep, tomo)
+            tsId = tomo.getTsId()
+            self._insertFunctionStep(self.convertInputStep, tsId)
+            self._insertFunctionStep(self.clipTomogramsStep, tsId)
+            self._insertFunctionStep(self.createOutputStep, tsId)
         self._insertFunctionStep(self.closingStep)
 
     def _initilize(self):
@@ -108,30 +115,39 @@ class EmanProtTomoClip(ProtEmantomoBase):
         # We'll do tomo by tomo instead of considering all the tomograms from the set to be of the same size
         for tomo in tomoList:
             self.tomoSizeAndCenterDict[tomo.getTsId()] = self._getSizeAndCenter(tomo, newDimsAndCenter)
+        self.tomoDict = {tomo.getTsId(): tomo for tomo in tomoList}
         return tomoList
 
-    def convertInputStep(self, tomo):
-        inFName = tomo.getFileName()
-        createLink(inFName, self._genLinkedFileName(inFName))
+    def convertInputStep(self, tsId: str):
+        self._runTsStep(tsId, 'linking the tomogram', self._convertInput)
 
-    def clipTomogramsStep(self, tomo):
-        inFile = tomo.getFileName()
-        sizeAndCenter = self.tomoSizeAndCenterDict[tomo.getTsId()]
-        args = f'{self._getInFileName(inFile)} {self._getOutFileName(inFile)} ' \
+    def _convertInput(self, tsId: str):
+        inFName = self.tomoDict[tsId].getFileName()
+        createLink(inFName, self._genLinkedFileName(tsId))
+
+    def clipTomogramsStep(self, tsId: str):
+        self._runTsStep(tsId, 'the clipping', self._clipTomogram)
+
+    def _clipTomogram(self, tsId: str):
+        sizeAndCenter = self.tomoSizeAndCenterDict[tsId]
+        args = f'{self._getInFileName(tsId)} {self._getOutFileName(tsId)} ' \
                f'--clip {",".join([str(int(val)) for val in sizeAndCenter])}'  # EMAN expects these values as integers
         runJob(None, self.program, args, env=Plugin.getEnviron(), cwd=self._getExtraPath())
 
-    def createOutputStep(self, tomo):
+    def createOutputStep(self, tsId: str):
+        self._runTsStep(tsId, 'registering the clipped tomogram', self._createOutput)
+
+    def _createOutput(self, tsId: str):
+        outTomos = getattr(self, self._possibleOutputs.tomograms.name, None)
+        if outTomos and tsId in outTomos.getTSIds():
+            return  # Registered by a previous execution of this step, e.g. before a Continue
+        outFName = self._getExtraPath(self._getOutFileName(tsId))
+        if not exists(outFName):
+            raise FileNotFoundError(f'No clipped tomogram {outFName}')
+        tomo = self.tomoDict[tsId]
         sr = self.samplingRate
-        # Create the output set if it does not exist yet
-        if not self.outSet:
-            inTomos = self.getObjByName(IN_TOMOS)
-            self.outSet = SetOfTomograms.create(self._getPath(), template='tomograms%s.sqlite')
-            self.outSet.copyInfo(inTomos)
-            self.outSet.setSamplingRate(sr)
         outTomo = Tomogram()
         outTomo.copyInfo(tomo)
-        outFName = self._getExtraPath(self._getOutFileName(tomo.getFileName()))
         setMRCSamplingRate(outFName, sr)
         outTomo.setFileName(outFName)
         # Update the origin if necessary
@@ -143,11 +159,30 @@ class EmanProtTomoClip(ProtEmantomoBase):
                              -sy * sr,
                              -sz * sr)
             outTomo.setOrigin(origin)
-        self.outSet.append(outTomo)
+        outTomos = self._getOutputSet()
+        outTomos.append(outTomo)
+        outTomos.write()
+        self._store(outTomos)
 
     def closingStep(self):
-        self._defineOutputs(**{self._possibleOutputs.tomograms.name: self.outSet})
-        self._defineSourceRelation(getattr(self, IN_TOMOS), self.outSet)
+        # Closed in any case: an open output keeps its consumers waiting
+        self._closeOutputSet()
+        if not getattr(self, self._possibleOutputs.tomograms.name, None):
+            raise Exception('No tomogram was clipped. Please check the Output Log > run.stdout and run.stderr')
+
+    def _getOutputSet(self) -> SetOfTomograms:
+        outTomos = getattr(self, self._possibleOutputs.tomograms.name, None)
+        if outTomos:
+            outTomos.enableAppend()
+        else:
+            outTomos = SetOfTomograms.create(self._getPath(), prefix='tomograms')
+            outTomos.copyInfo(self.getObjByName(IN_TOMOS))
+            outTomos.setSamplingRate(self.samplingRate)
+            outTomos.setStreamState(Set.STREAM_OPEN)
+            # Defined as soon as it exists, so a Continue keeps what was published
+            self._defineOutputs(**{self._possibleOutputs.tomograms.name: outTomos})
+            self._defineSourceRelation(getattr(self, IN_TOMOS), outTomos)
+        return outTomos
 
     # --------------------------- INFO functions -----------------------------
     def _methods(self):
@@ -155,7 +190,7 @@ class EmanProtTomoClip(ProtEmantomoBase):
         return methodsMsgs
 
     def _validate(self):
-        errorMsg = []
+        errorMsg = super()._validate()
         inVals = [self.xDim.get(), self.yDim.get(), self.zDim.get(), self.xc.get(), self.yc.get(), self.zc.get()]
         if all(x is None for x in inVals):
             errorMsg.append('At least one of the new center coordinates or the new dimensions must be filled.')
@@ -186,12 +221,15 @@ class EmanProtTomoClip(ProtEmantomoBase):
     def getInTomosDir(self):
         return self._getExtraPath(self.IN_TOMOGRAMS_DIR)
 
-    def _genLinkedFileName(self, inFile):
-        return join(self.getInTomosDir(), basename(inFile))
+    # Files named after the tsId: two input tomograms may have the same file name
+    def _getFileName(self, tsId):
+        return tsId + splitext(self.tomoDict[tsId].getFileName())[1]
 
-    @staticmethod
-    def _getOutFileName(inFile):
-        return join(TOMOGRAMS_DIR, basename(inFile))
+    def _genLinkedFileName(self, tsId):
+        return join(self.getInTomosDir(), self._getFileName(tsId))
 
-    def _getInFileName(self, inFile):
-        return join(self.IN_TOMOGRAMS_DIR, basename(inFile))
+    def _getOutFileName(self, tsId):
+        return join(TOMOGRAMS_DIR, self._getFileName(tsId))
+
+    def _getInFileName(self, tsId):
+        return join(self.IN_TOMOGRAMS_DIR, self._getFileName(tsId))

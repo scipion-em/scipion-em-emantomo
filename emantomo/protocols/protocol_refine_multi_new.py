@@ -32,11 +32,12 @@ from emantomo.convert.lstConvert import EmanLstReader
 from emantomo.objects import EmanSetOfParticles
 from pwem.convert.headers import fixVolume
 from pwem.emlib.image import ImageHandler
+from pwem.objects import Volume
 from pyworkflow.protocol import PointerParam, IntParam, FloatParam, BooleanParam, StringParam, LEVEL_ADVANCED
 from pyworkflow.utils import Message
-from tomo.objects import SetOfSubTomograms, SetOfClassesSubTomograms, SubTomogram, AverageSubTomogram
+from tomo.objects import SetOfSubTomograms, SetOfClassesSubTomograms
 from emantomo.protocols.protocol_base import ProtEmantomoBase, IN_SUBTOMOS, REF_VOL
-from emantomo.constants import SYMMETRY_HELP_MSG, THREED, ALI3D_BASENAME, ALI2D_BASENAME, SPTCLS_00_DIR, CLASS, \
+from emantomo.constants import SYMMETRY_HELP_MSG, THREED, ALI3D_BASENAME, ALI2D_BASENAME, SPTCLS_00_DIR, \
     SPT_00_DIR
 
 
@@ -192,14 +193,17 @@ class EmanProtMultiRefinementNew(ProtEmantomoBase):
         # Output 1: aligned particles
         # outParticles.setAli2dLstFile(self.ali2dLst)
         # outParticles.setAli3dLstFile(self.ali3dLst)
-        align3dData = EmanLstReader.align3dLst2Scipion(align3dFiles, self.inParticles, outParticles)
+        EmanLstReader.align3dLst2Scipion(align3dFiles, self.inParticles, outParticles)
+        outParticles.write()
 
-        # Output 2: Classes subtomograms
-        classes3d = SetOfClassesSubTomograms.create(self._getPath(), template='subtomogramClasses%s.sqlite')
+        # Output 2: Classes subtomograms. Each input particle takes the class and alignment it got above, by objId
+        self._classified = {particle.getObjId(): (particle.getClassId(), particle.getTransform().clone(),
+                                                  particle.getEmanScore())
+                            for particle in outParticles}
+        classes3d = SetOfClassesSubTomograms.create(self._getPath(), prefix='subtomogramClasses')
         classes3d.setImages(inParticlesPointer)
         classes3d.classifyItems(updateItemCallback=self._updateParticle,
-                                updateClassCallback=self._updateClass,
-                                itemDataIterator=iter(align3dData))
+                                updateClassCallback=self._updateClass)
 
         # Define outputs and relations
         self._defineOutputs(**{self._possibleOutputs.subtomograms.name: outParticles,
@@ -245,13 +249,15 @@ class EmanProtMultiRefinementNew(ProtEmantomoBase):
             args.append('--skipali')
         if self.make3dThread.get():
             args.append('--m3dthread')
+        if self.extraParams.get():
+            args.append(self.extraParams.get())
         return ' '.join(args)
 
     def getReferenceFiles(self):
         refs = self.getAttrib(REF_VOL)
         refList = None
         if refs:
-            if isinstance(refs, SubTomogram):
+            if isinstance(refs, Volume):  # A single reference
                 refList = [abspath(refs.getFileName())]
             else:
                 refList = [abspath(vol.getFileName()) for vol in refs]
@@ -263,7 +269,7 @@ class EmanProtMultiRefinementNew(ProtEmantomoBase):
         if nClasses > 0:
             return nClasses
         else:
-            return 1 if isinstance(refs, SubTomogram) else len(refs)
+            return 1 if isinstance(refs, Volume) else len(refs)
 
     def getOutputAvgFile(self, classNum):
         return self.getOutputFile(classNum, THREED, 'hdf')
@@ -282,14 +288,21 @@ class EmanProtMultiRefinementNew(ProtEmantomoBase):
     def getOutputThreed(self, classNum, ext, onlyBaseName=False):
         return self.getOutputFile(classNum, THREED + '_', ext, onlyBaseName=onlyBaseName)
 
-    @staticmethod
-    def _updateParticle(item, row):
-        item.setClassId(row[CLASS])
+    def _updateParticle(self, item, row):
+        classified = self._classified.get(item.getObjId())
+        if classified is None:  # Not in any class
+            item._appendItem = False
+            return
+        classId, transform, score = classified
+        item.setClassId(classId)
+        item.setTransform(transform)
+        item.setEmanScore(score)
 
     def _updateClass(self, item):
         item.setAlignment3D()
         representative = item.getRepresentative()
-        representative.setLocation(self.getOutputThreed(item.getObjId(), 'mrc'))
+        # Class ids start at 1, EMAN's at 0
+        representative.setLocation(self.getOutputThreed(item.getObjId() - 1, 'mrc'))
 
     # --------------------------- INFO functions --------------------------------
     def _validate(self):
@@ -305,7 +318,7 @@ class EmanProtMultiRefinementNew(ProtEmantomoBase):
             errorMsg.append('At least a number of classes or a set of references is required.')
         if refs:
             # Dimensions
-            ref = refs if type(refs) is AverageSubTomogram else refs.getFirstItem()
+            ref = refs if isinstance(refs, Volume) else refs.getFirstItem()
             x, y, z = ref.getDim()
             refsDims = (x, y, z)
             if refsDims != inParticlesDims:

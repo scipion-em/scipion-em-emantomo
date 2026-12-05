@@ -137,14 +137,19 @@ def readCoordinate3D(box, inputTomo, origin=const.BOTTOM_LEFT_CORNER, scale=1):
     return coord
 
 
-def writeSetOfSubTomograms(subtomogramSet, path, **kwargs):
+def writeSetOfSubTomograms(subtomogramSet, path, linkHdf=True, **kwargs):
     """ Convert the imgSet particles to .hdf files as expected by Eman.
         This function should be called from a current dir where
         the images in the set are available.
+
+        :param linkHdf: link the HDF files of the set as they are, with every particle they hold, which may be more
+            than the set has (e.g. for subsets). When False, the particles of the set are written one by one.
+        :return: {hdf file written: [objIds of its particles, in the order they were written]}, or None when the
+            HDF files were linked.
         """
     firstItem = subtomogramSet.getFirstItem()
     ext = pwutils.getExt(firstItem.getFileName())[1:]
-    if ext == 'hdf':
+    if ext == 'hdf' and linkHdf:
         # create links if input has hdf format
         for fn in subtomogramSet.getFiles():
             newFn = pwutils.removeBaseExt(fn).split('__ctf')[0] + '.hdf'
@@ -154,6 +159,7 @@ def writeSetOfSubTomograms(subtomogramSet, path, **kwargs):
     else:
         fileName = ""
         a = 0
+        stackOrder = {}
         proc = Plugin.createEmanProcess(args='write')
 
         for subtomo in subtomogramSet.iterItems(orderBy=['_volId', 'id'], direction='ASC'):
@@ -174,6 +180,7 @@ def writeSetOfSubTomograms(subtomogramSet, path, **kwargs):
                 objDict['_shifts'] = shift.tolist()
                 objDict['_angles'] = angles.tolist()
             objDict['_itemId'] = subtomo.getObjId()
+            stackOrder.setdefault(objDict['hdfFn'], []).append(subtomo.getObjId())
 
             objFn = objDict['_filename']
             # the index in EMAN begins with 0
@@ -190,6 +197,7 @@ def writeSetOfSubTomograms(subtomogramSet, path, **kwargs):
             print(json.dumps(objDict), file=proc.stdin, flush=True)
             proc.stdout.readline()
         proc.kill()
+        return stackOrder
 
 
 def convertImage(inputLoc, outputLoc):
@@ -342,10 +350,17 @@ def getLastParticlesParams(directory):
     return output
 
 
-def updateSetOfSubTomograms(inputSetOfSubTomograms, outputSetOfSubTomograms, particlesParams):
-    """Update a set of subtomograms from a template and copy attributes coverage/score/transform"""
+def updateSetOfSubTomograms(inputSetOfSubTomograms, outputSetOfSubTomograms, particlesParams, stackOrder=None):
+    """Update a set of subtomograms from a template and copy attributes coverage/score/transform
+
+    :param stackOrder: objIds of the subtomograms in the order of the stack EMAN processed, whose positions key
+        particlesParams. Without it, the stack is assumed to be in the order of the input set.
+    """
+    positions = {objId: position for position, objId in enumerate(stackOrder)} if stackOrder else None
 
     def updateSubTomogram(subTomogram, index):
+        if positions is not None:
+            index = positions.get(subTomogram.getObjId())
         particleParams = particlesParams.get(index)
         if not particleParams:
             print("Could not get params for particle %d" % index)
@@ -372,7 +387,7 @@ def jsonFilesFromSet(setScipion, path):
     if isinstance(setScipion, SetOfTomograms):
         tomo_files = []
         for file in setScipion.getFiles():
-            file = jsonFileFromTomoFile(file, path)
+            json_files.append(jsonFileFromTomoFile(file, path))
             tomo_files.append(file)
         return json_files, tomo_files
     elif isinstance(setScipion, SetOfTiltSeries):
@@ -411,13 +426,18 @@ def writeViewerCoordsCounterFile(tsId, path, count):
 
 
 def setCoords3D2Jsons(json_files, setCoords, mode="w"):
-    tomoIds = setCoords.getTSIds()
-    json_files = sorted(json_files)
-    for tomoId, jsonFile in zip(tomoIds, json_files):
-        coordList = []
+    """ Write the coordinates of each tomogram into its own file among json_files: the one named after the tomogram
+    file (jsonFileFromTomoFile), never another by position (e.g. when some tomograms have no coordinates). """
+    jsonFilesByName = {basename(jsonFile): jsonFile for jsonFile in json_files}
+    for tomo in [tomo.clone() for tomo in setCoords.getPrecedents()]:
+        tomoId = tomo.getTsId()
+        jsonFile = jsonFilesByName.get(basename(jsonFileFromTomoFile(tomo.getFileName(), '')))
         groupIds = setCoords.getUniqueValues("_groupId", where='_tomoId="%s"' % tomoId)
+        if jsonFile is None or not groupIds:
+            continue
+        coordList = []
         dictEman = dict(zip(groupIds, range(len(groupIds))))
-        for coord in setCoords.iterCoordinates():
+        for coord in setCoords.iterCoordinates(volume=tomo):
             addCoordinate2Json(coord, coordList, jsonFile, dictEman)
 
         writeEmanCoordsJson(coordList, jsonFile, setCoords.getBoxSize(), dictEman, groupIds, mode=mode)
@@ -505,7 +525,8 @@ def jsons2SetCoords3D(protocol, setTomograms, outPath):
         jsonBoxDict = loadJson(jsonFnbase)
 
         if first:
-            coord3DSet.setBoxSize(int(jsonBoxDict["class_list"]["0"]["boxsize"]))
+            # The box size of the first class, whichever its number is
+            coord3DSet.setBoxSize(int(next(iter(jsonBoxDict["class_list"].values()))["boxsize"]))
             first = False
 
         for key in list(jsonBoxDict["class_list"].keys()):
